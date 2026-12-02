@@ -133,8 +133,11 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          domain="$DOMAIN_NAME"
-          if [ -z "$CERTIFICATE_ARN" ]; then domain=""; fi
+          # SAM refuses an empty override; without a certificate the template's empty defaults apply.
+          parameters=(--parameter-overrides "DomainName=-" "CertificateArn=-")
+          if [ -n "$CERTIFICATE_ARN" ]; then
+            parameters=(--parameter-overrides "DomainName=$DOMAIN_NAME" "CertificateArn=$CERTIFICATE_ARN")
+          fi
           sam deploy \
             --template-file template.yaml \
             --stack-name "$STACK_NAME" \
@@ -145,7 +148,7 @@ jobs:
             --capabilities CAPABILITY_AUTO_EXPAND \
             --no-confirm-changeset \
             --no-fail-on-empty-changeset \
-            --parameter-overrides "DomainName=$domain" "CertificateArn=$CERTIFICATE_ARN" \
+            "${parameters[@]}" \
             --tags "app=graphrt-marketplace" "version=$VERSION"
 
       - name: Smoke test
