@@ -183,11 +183,17 @@ jobs:
             echo "- Health: \`$health\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # A manual run of main tags a version that was never tagged (a failed push deploy); a rollback
+      # to an earlier tag finds its tag already there.
       - name: Tag the deployed version
-        if: github.event_name == 'push'
         env:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
+          git fetch -q --tags origin
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "v$VERSION is already tagged"
+            exit 0
+          fi
           git tag "v$VERSION"
           git push origin "v$VERSION"
