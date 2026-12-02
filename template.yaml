@@ -9,17 +9,17 @@ Description: >-
 Parameters:
   DomainName:
     Type: String
-    Default: ''
-    Description: Custom domain (plugins.graphrt.com); empty serves only the CloudFront domain.
+    Default: '-'
+    Description: Custom domain (plugins.graphrt.com); '-' serves only the CloudFront domain.
   CertificateArn:
     Type: String
-    Default: ''
-    Description: ISSUED ACM certificate in us-east-1 for DomainName; empty serves only the CloudFront domain.
+    Default: '-'
+    Description: ISSUED ACM certificate in us-east-1 for DomainName; '-' serves only the CloudFront domain.
 
 Conditions:
   HasDomain: !And
-    - !Not [!Equals [!Ref DomainName, '']]
-    - !Not [!Equals [!Ref CertificateArn, '']]
+    - !Not [!Equals [!Ref DomainName, '-']]
+    - !Not [!Equals [!Ref CertificateArn, '-']]
 
 Resources:
   # The signed files: v1/head.json, v1/statements/<sha256>.json, v1/blobs/{icons,details}/*. Written only by
