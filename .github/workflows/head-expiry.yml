@@ -1,0 +1,34 @@
+# D6 alarm: the signed head expires 14 days after it is signed and is re-signed weekly by graphrt-plugins'
+# release workflow. This fails (and GitHub notifies) when the live head has fewer than 3 days left.
+name: Head expiry
+
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Days left on the live head
+        env:
+          URL: https://plugins.graphrt.com/v1/head
+          MIN_DAYS: "3"
+        run: |
+          set -euo pipefail
+          status="$(curl -sS -o head.json -w '%{http_code}' --max-time 30 "$URL?check=$GITHUB_RUN_ID")"
+          if [ "$status" = "503" ]; then echo "::notice::no head published yet"; exit 0; fi
+          if [ "$status" != "200" ]; then echo "::error::$URL answered $status"; exit 1; fi
+          expires_at="$(jq -r '.head | fromjson | .expires_at' head.json)"
+          seq="$(jq -r '.head | fromjson | .seq' head.json)"
+          left=$(( ($(date -d "$expires_at" +%s) - $(date +%s)) / 86400 ))
+          echo "head seq $seq expires at $expires_at ($left days left)"
+          echo "head seq $seq expires at $expires_at ($left days left)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$left" -lt "$MIN_DAYS" ]; then
+            echo "::error::the marketplace head expires in $left days; run graphrt-plugins' release workflow (re-sign the head)"
+            exit 1
+          fi

@@ -1,0 +1,36 @@
+[package]
+name = "graphrt-marketplace"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "plugins.graphrt.com: serves the signed Graphrt plugin marketplace"
+repository = "https://github.com/Graphrt/graphrt-marketplace"
+publish = false
+
+[dependencies]
+aws-config = { version = "1.13.4", features = ["behavior-version-latest"] }
+aws-sdk-s3 = "1.163.0"
+futures = "0.3.34"
+hex = "0.4.3"
+lambda_http = "1.3.2"
+semver = "1.0.28"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["fmt", "json", "env-filter"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "test-util"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

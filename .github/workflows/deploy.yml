@@ -1,0 +1,190 @@
+# Deploys plugins.graphrt.com (stack graphrt-marketplace) from CI only.
+#
+# - A push to main whose Cargo.toml version has no `v<version>` tag yet deploys, smoke tests and tags it. A push
+#   without a version bump deploys nothing (CI still checks it).
+# - Run it by hand (workflow_dispatch, on main) with `ref` = an earlier tag to roll back, or empty to redeploy main
+#   (for example once the plugins.graphrt.com certificate is issued).
+#
+# AWS access: OIDC role gha-deploy-graphrt-marketplace (main only). Change sets run as graphrt-marketplace-cfn-exec.
+# Both live in the github-deploy-roles stack (Graphrt/graphrt-landing-page deploy/aws/ci).
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag or commit to deploy (rollback); empty deploys main"
+        required: false
+        default: ""
+
+permissions:
+  contents: write # push the v<version> tag
+  id-token: write # OIDC
+
+concurrency:
+  group: deploy-marketplace
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-southeast-1
+  STACK_NAME: graphrt-marketplace
+  DOMAIN_NAME: plugins.graphrt.com
+  AWS_ROLE_ARN: arn:aws:iam::389831884942:role/gha-deploy-graphrt-marketplace
+  CFN_EXEC_ROLE_ARN: arn:aws:iam::389831884942:role/graphrt-marketplace-cfn-exec
+  ARTIFACTS_BUCKET: graphrt-marketplace-artifacts-389831884942
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      deploy: ${{ steps.plan.outputs.deploy }}
+      version: ${{ steps.plan.outputs.version }}
+      ref: ${{ steps.plan.outputs.ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+      - id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "$version" ]; then echo "::error::no version in Cargo.toml"; exit 1; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "push" ] && git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "v$version is already deployed; nothing to do"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    needs: plan
+    if: needs.plan.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-lambda
+      - run: cargo test --locked
+      - run: cargo lambda build --release --arm64 --output-format zip --locked
+      - uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # CloudFront needs the certificate in us-east-1. It is requested once (DNS validation); until it is ISSUED
+      # (the validation CNAME is on Cloudflare) the stack serves only the CloudFront domain.
+      - name: Certificate for plugins.graphrt.com
+        id: certificate
+        run: |
+          set -euo pipefail
+          find_certificate() {
+            aws acm list-certificates --region us-east-1 --certificate-statuses "$1" \
+              --query "CertificateSummaryList[?DomainName=='$DOMAIN_NAME'].CertificateArn | [0]" --output text
+          }
+          arn="$(find_certificate ISSUED)"
+          if [ "$arn" != "None" ] && [ -n "$arn" ]; then
+            echo "certificate issued: $arn"
+            echo "arn=$arn" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          pending="$(find_certificate PENDING_VALIDATION)"
+          if [ "$pending" = "None" ] || [ -z "$pending" ]; then
+            pending="$(aws acm request-certificate --region us-east-1 --domain-name "$DOMAIN_NAME" \
+              --validation-method DNS --idempotency-token graphrtmarketplace --query CertificateArn --output text)"
+            sleep 10
+          fi
+          record="$(aws acm describe-certificate --region us-east-1 --certificate-arn "$pending" \
+            --query 'Certificate.DomainValidationOptions[0].ResourceRecord' --output json)"
+          echo "::warning::certificate for $DOMAIN_NAME is waiting for DNS validation; deploying without the custom domain"
+          {
+            echo "### Certificate for $DOMAIN_NAME is pending validation"
+            echo
+            echo "Add this DNS record on Cloudflare (DNS only, not proxied), then run this workflow again:"
+            echo
+            echo '```json'
+            echo "$record"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "arn=" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy the stack
+        env:
+          CERTIFICATE_ARN: ${{ steps.certificate.outputs.arn }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          domain="$DOMAIN_NAME"
+          if [ -z "$CERTIFICATE_ARN" ]; then domain=""; fi
+          sam deploy \
+            --template-file template.yaml \
+            --stack-name "$STACK_NAME" \
+            --region "$AWS_REGION" \
+            --s3-bucket "$ARTIFACTS_BUCKET" \
+            --s3-prefix "$STACK_NAME" \
+            --role-arn "$CFN_EXEC_ROLE_ARN" \
+            --capabilities CAPABILITY_AUTO_EXPAND \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides "DomainName=$domain" "CertificateArn=$CERTIFICATE_ARN" \
+            --tags "app=graphrt-marketplace" "version=$VERSION"
+
+      - name: Smoke test
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          cf_domain="$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$AWS_REGION" \
+            --query "Stacks[0].Outputs[?OutputKey=='DistributionDomainName'].OutputValue | [0]" --output text)"
+          base="https://$cf_domain"
+          echo "smoke testing $base"
+          # A new distribution or function can take a moment; the health route is never cached for long.
+          for attempt in $(seq 1 30); do
+            if health="$(curl -fsS --max-time 20 "$base/v1/healthz?deploy=$GITHUB_RUN_ID-$attempt")" \
+              && [ "$(jq -r .version <<<"$health")" = "$VERSION" ]; then
+              break
+            fi
+            if [ "$attempt" = 30 ]; then echo "::error::$base/v1/healthz did not answer with version $VERSION"; exit 1; fi
+            sleep 10
+          done
+          echo "$health"
+          if [ "$(jq -r .seq <<<"$health")" != "null" ]; then
+            curl -fsS --max-time 20 "$base/v1/head?deploy=$GITHUB_RUN_ID" | jq -e '.head and .signature' >/dev/null
+            curl -fsS --max-time 20 "$base/v1/plugins?limit=1&deploy=$GITHUB_RUN_ID" | jq -e '.items | length == 1' >/dev/null
+          else
+            echo "no head published yet; skipped the catalog routes"
+          fi
+          {
+            echo "### Deployed graphrt-marketplace $VERSION"
+            echo
+            echo "- CloudFront: $base"
+            echo "- Health: \`$health\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Tag the deployed version
+        if: github.event_name == 'push'
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          git tag "v$VERSION"
+          git push origin "v$VERSION"
