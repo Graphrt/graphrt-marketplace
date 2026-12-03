@@ -84,6 +84,8 @@ pub struct Snapshot {
     pub listings: BTreeMap<(Kind, String), Listing>,
     /// Statements left out, as `kind name@version: reason`.
     pub dropped: Vec<String>,
+    /// `stats/summary.json` (download counts, unsigned display data), when published.
+    pub stats: Option<serde_json::Value>,
 }
 
 impl Snapshot {
@@ -202,12 +204,44 @@ pub async fn load(
         }
     }
     dropped.sort();
+    let stats = load_stats(store).await;
     Ok(Some(Snapshot {
         signed_head,
         head,
         listings,
         dropped,
+        stats,
     }))
+}
+
+pub const STATS_KEY: &str = "stats/summary.json";
+const STATS_SCHEMA: &str = "graphrt.stats/1";
+
+/// The download statistics, or `None` when there are none yet or they cannot be read (logged):
+/// statistics never stop the catalog from being served.
+async fn load_stats(store: &impl ObjectStore) -> Option<serde_json::Value> {
+    let bytes = match store.get(STATS_KEY).await {
+        Ok(bytes) => bytes?,
+        Err(error) => {
+            tracing::warn!(%error, "download statistics not read");
+            return None;
+        }
+    };
+    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(stats)
+            if stats.get("schema").and_then(serde_json::Value::as_str) == Some(STATS_SCHEMA) =>
+        {
+            Some(stats)
+        }
+        Ok(_) => {
+            tracing::warn!("download statistics have another schema");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "download statistics are not JSON");
+            None
+        }
+    }
 }
 
 /// Checks a stored statement against its pin and builds its index fields.

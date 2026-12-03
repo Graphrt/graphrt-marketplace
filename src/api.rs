@@ -89,8 +89,13 @@ pub fn handle(
             },
             Err(error) => Response::error(500, error.to_string()),
         },
+        ["stats"] => stats_overview(snapshot),
         [section] => match kind_of(section) {
             Some(kind) => list(snapshot, kind, query),
+            None => Response::error(404, "not found"),
+        },
+        [section, name, "stats"] => match kind_of(section) {
+            Some(kind) => stats_of(snapshot, kind, name),
             None => Response::error(404, "not found"),
         },
         [section, name] => match kind_of(section) {
@@ -147,6 +152,7 @@ enum Sort {
     Relevance,
     Name,
     Published,
+    Downloads,
 }
 
 struct Filters {
@@ -188,9 +194,10 @@ fn parse_filters(query: &HashMap<String, String>) -> Result<Filters, String> {
         None | Some("name") => Sort::Name,
         Some("relevance") => Sort::Relevance,
         Some("published") => Sort::Published,
+        Some("downloads") => Sort::Downloads,
         Some(other) => {
             return Err(format!(
-                "unknown sort `{other}` (relevance, name, published)"
+                "unknown sort `{other}` (relevance, name, published, downloads)"
             ));
         }
     };
@@ -284,6 +291,95 @@ fn matches(release: &Release, filters: &Filters) -> bool {
         && (filters.include_yanked || release.yanked.is_none())
 }
 
+fn stats_section(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Plugin => "plugins",
+        Kind::Skill => "skills",
+    }
+}
+
+fn stats_entry<'a>(snapshot: &'a Snapshot, kind: Kind, name: &str) -> Option<&'a Value> {
+    snapshot.stats.as_ref()?.get(stats_section(kind))?.get(name)
+}
+
+/// `(last_30_days, total)`, for sorting by downloads.
+fn download_counts(snapshot: &Snapshot, kind: Kind, name: &str) -> (u64, u64) {
+    let entry = stats_entry(snapshot, kind, name);
+    let number = |field: &str| {
+        entry
+            .and_then(|entry| entry.get(field))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    (number("last_30_days"), number("total"))
+}
+
+/// The download counts a list item carries (unsigned display data), or null without statistics.
+fn downloads_json(snapshot: &Snapshot, kind: Kind, name: &str) -> Value {
+    match stats_entry(snapshot, kind, name) {
+        None => Value::Null,
+        Some(entry) => json!({
+            "total": entry.get("total").cloned().unwrap_or(Value::Null),
+            "last_7_days": entry.get("last_7_days").cloned().unwrap_or(Value::Null),
+            "last_30_days": entry.get("last_30_days").cloned().unwrap_or(Value::Null),
+        }),
+    }
+}
+
+/// `GET /v1/stats`: the download counts of every plugin and skill, without versions or days.
+fn stats_overview(snapshot: &Snapshot) -> Response {
+    let Some(stats) = &snapshot.stats else {
+        return Response::error(404, "no download statistics are published yet");
+    };
+    let section = |kind: Kind| -> Value {
+        let names = stats.get(stats_section(kind)).and_then(Value::as_object);
+        Value::Object(
+            names
+                .map(|names| {
+                    names
+                        .keys()
+                        .map(|name| (name.clone(), downloads_json(snapshot, kind, name)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        )
+    };
+    Response::json(
+        200,
+        LIST_MAX_AGE,
+        json!({
+            "generated_at": stats.get("generated_at").cloned().unwrap_or(Value::Null),
+            "since": stats.get("since").cloned().unwrap_or(Value::Null),
+            "plugins": section(Kind::Plugin),
+            "skills": section(Kind::Skill),
+        }),
+    )
+}
+
+/// `GET /v1/plugins/<name>/stats`: total, last 7 and 30 days, versions with platforms, and days.
+fn stats_of(snapshot: &Snapshot, kind: Kind, name: &str) -> Response {
+    if snapshot.listing(kind, name).is_none() {
+        return Response::error(404, format!("no {} named `{name}`", kind.as_str()));
+    }
+    let Some(stats) = &snapshot.stats else {
+        return Response::error(404, "no download statistics are published yet");
+    };
+    let entry = stats_entry(snapshot, kind, name).cloned().unwrap_or_else(
+        || json!({"total": 0, "last_7_days": 0, "last_30_days": 0, "versions": {}, "daily": []}),
+    );
+    Response::json(
+        200,
+        LIST_MAX_AGE,
+        json!({
+            "kind": kind.as_str(),
+            "name": name,
+            "generated_at": stats.get("generated_at").cloned().unwrap_or(Value::Null),
+            "since": stats.get("since").cloned().unwrap_or(Value::Null),
+            "downloads": entry,
+        }),
+    )
+}
+
 fn list(snapshot: &Snapshot, kind: Kind, query: &HashMap<String, String>) -> Response {
     let filters = match parse_filters(query) {
         Ok(filters) => filters,
@@ -313,6 +409,13 @@ fn list(snapshot: &Snapshot, kind: Kind, query: &HashMap<String, String>) -> Res
                 .cmp(&left.2.published_at)
                 .then_with(|| left.2.name.cmp(&right.2.name))
         }),
+        Sort::Downloads => hits.sort_by(|left, right| {
+            let key = |release: &Release| download_counts(snapshot, kind, &release.name);
+            let (left_counts, right_counts) = (key(left.2), key(right.2));
+            right_counts
+                .cmp(&left_counts)
+                .then_with(|| left.2.name.cmp(&right.2.name))
+        }),
         Sort::Relevance => hits.sort_by(|left, right| {
             right
                 .0
@@ -328,6 +431,7 @@ fn list(snapshot: &Snapshot, kind: Kind, query: &HashMap<String, String>) -> Res
         .map(|(_, listing, release)| {
             let mut item = release_json(release);
             item["deprecated"] = listing.deprecated.clone().unwrap_or(Value::Null);
+            item["downloads"] = downloads_json(snapshot, kind, &listing.name);
             item
         })
         .collect();
@@ -633,5 +737,76 @@ mod tests {
             handle(Some(&snapshot), "GET", "/v1/themes", &HashMap::new()).status,
             404
         );
+    }
+
+    async fn snapshot_with_stats() -> Snapshot {
+        let mut store = store_with(
+            &[
+                Version {
+                    kind: Kind::Plugin,
+                    name: "duckdb",
+                    version: "0.1.1",
+                    entry: plugin_entry("duckdb", "0.1.1", json!({})),
+                },
+                Version {
+                    kind: Kind::Plugin,
+                    name: "slack",
+                    version: "0.2.0",
+                    entry: plugin_entry("slack", "0.2.0", json!({})),
+                },
+            ],
+            3,
+        );
+        let stats = json!({"schema": "graphrt.stats/1", "generated_at": "2026-12-03T00:40:00Z", "since": "2026-12-02",
+            "plugins": {"slack": {"total": 90, "last_7_days": 9, "last_30_days": 40, "versions": {"0.2.0": {"total": 90, "platforms": {"any": 90}}},
+                                  "daily": [{"date": "2026-12-03", "count": 9}]},
+                        "duckdb": {"total": 120, "last_7_days": 1, "last_30_days": 5, "versions": {}, "daily": []}},
+            "skills": {}});
+        store.insert(
+            crate::catalog::STATS_KEY,
+            serde_json::to_vec(&stats).unwrap(),
+        );
+        load(&store, None).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn lists_carry_download_counts_and_sort_by_them() {
+        let snapshot = snapshot_with_stats().await;
+        let (_, body) = get(&snapshot, "/v1/plugins", &[("sort", "downloads")]);
+        assert_eq!(
+            names(&body),
+            ["slack@0.2.0", "duckdb@0.1.1"],
+            "the last 30 days decide, then the total"
+        );
+        assert_eq!(
+            body["items"][0]["downloads"],
+            json!({"total": 90, "last_7_days": 9, "last_30_days": 40})
+        );
+    }
+
+    #[tokio::test]
+    async fn stats_routes_answer_per_plugin_and_overall() {
+        let snapshot = snapshot_with_stats().await;
+        let (status, body) = get(&snapshot, "/v1/plugins/slack/stats", &[]);
+        assert_eq!(status, 200);
+        assert_eq!(
+            body["downloads"]["versions"]["0.2.0"]["platforms"]["any"],
+            90
+        );
+        assert_eq!(body["downloads"]["daily"][0]["count"], 9);
+        let (status, body) = get(&snapshot, "/v1/stats", &[]);
+        assert_eq!(status, 200);
+        assert_eq!(body["plugins"]["duckdb"]["total"], 120);
+        assert_eq!(get(&snapshot, "/v1/plugins/nope/stats", &[]).0, 404);
+    }
+
+    #[tokio::test]
+    async fn without_statistics_lists_still_work() {
+        let snapshot = snapshot().await;
+        let (status, body) = get(&snapshot, "/v1/plugins", &[("sort", "downloads")]);
+        assert_eq!(status, 200);
+        assert!(body["items"][0]["downloads"].is_null());
+        assert_eq!(get(&snapshot, "/v1/stats", &[]).0, 404);
+        assert_eq!(get(&snapshot, "/v1/plugins/duckdb/stats", &[]).0, 404);
     }
 }

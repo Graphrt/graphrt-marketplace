@@ -58,3 +58,17 @@ One version: `{"kind", "name", "version", "channel", "yanked", "statement", "sig
 
 Immutable files referenced by statements: `/blobs/icons/<name>`, `/blobs/details/<name>`. Each statement pins
 their sha256.
+
+## Download statistics
+
+Unsigned display data from graphrt-plugins' daily `scripts/marketplace-stats.mjs`: GitHub's download count of every
+release asset, read once a day. No IP address, user id or anything about who downloaded is kept (D11).
+
+- List items carry `downloads`: `{"total", "last_7_days", "last_30_days"}` (null before the first statistics), and
+  `sort=downloads` orders by the last 30 days, then the total.
+- `GET /v1/stats`: those three numbers for every plugin and skill, with `generated_at` and `since` (the first day
+  counted per day).
+- `GET /v1/plugins/<name>/stats` (and `/v1/skills/<name>/stats`): `downloads` with `total`, `last_7_days`,
+  `last_30_days`, `versions` (`{"<version>": {"total", "platforms": {"<platform>": n}}}`) and `daily`
+  (`[{"date", "count"}]`, up to 90 days).
+- `404` before statistics are published.
