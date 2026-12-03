@@ -72,6 +72,31 @@ Resources:
             Condition:
               Bool: { aws:SecureTransport: 'false' }
 
+  # CloudFront access logs (standard logging), kept 7 days (D11): only the daily statistics job reads them, to
+  # count downloads of S3-hosted tarballs; what it keeps has no IP address or user id.
+  LogsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub graphrt-marketplace-${AWS::AccountId}-logs
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      # CloudFront standard logging writes through an ACL grant.
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerPreferred }]
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-after-7-days
+            Status: Enabled
+            ExpirationInDays: 7
+
   ApiLogGroup:
     Type: AWS::Logs::LogGroup
     DeletionPolicy: Delete
@@ -97,6 +122,7 @@ Resources:
           MARKETPLACE_BUCKET: !Ref DataBucket
           MARKETPLACE_PREFIX: v1/
           MARKETPLACE_REFRESH_SECONDS: '30'
+          COLLAB_URL: https://collab.graphrt.com
           RUST_LOG: info
       Events:
         Api:
@@ -105,6 +131,12 @@ Resources:
             ApiId: !Ref HttpApi
             Path: /v1/{proxy+}
             Method: GET
+        Publish:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /v1/publish/{proxy+}
+            Method: ANY
 
   HttpApi:
     Type: AWS::Serverless::HttpApi
@@ -179,7 +211,22 @@ Resources:
           OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
           # Managed-CORS-and-SecurityHeadersPolicy
           ResponseHeadersPolicyId: e61eb60c-9c35-4d20-a928-2b84e02af89c
+        Logging:
+          Bucket: !GetAtt LogsBucket.DomainName
+          Prefix: cloudfront/
+          IncludeCookies: false
         CacheBehaviors:
+          # The publisher API: per account, never cached, all methods, the Authorization header passed on.
+          - PathPattern: /v1/publish/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            # Managed-CachingDisabled
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            # Managed-AllViewerExceptHostHeader
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
           - PathPattern: /blobs/*
             TargetOriginId: blobs
             ViewerProtocolPolicy: redirect-to-https

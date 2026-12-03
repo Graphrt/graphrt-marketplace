@@ -90,6 +90,7 @@ pub fn handle(
             Err(error) => Response::error(500, error.to_string()),
         },
         ["stats"] => stats_overview(snapshot),
+        ["publishers", slug] => publisher_page(snapshot, slug),
         [section] => match kind_of(section) {
             Some(kind) => list(snapshot, kind, query),
             None => Response::error(404, "not found"),
@@ -377,6 +378,47 @@ fn stats_of(snapshot: &Snapshot, kind: Kind, name: &str) -> Response {
             "since": stats.get("since").cloned().unwrap_or(Value::Null),
             "downloads": entry,
         }),
+    )
+}
+
+/// `GET /v1/publishers/<slug>`: a publisher's name and the current stable version of each of its plugins, with
+/// download counts. Built from the signed statements (`publisher_slug`, `publisher`); official plugins are `graphrt`.
+fn publisher_page(snapshot: &Snapshot, slug: &str) -> Response {
+    let releases: Vec<(&Listing, &Release)> = snapshot
+        .listings_of(Kind::Plugin)
+        .filter_map(|listing| {
+            listing
+                .current(Channel::Stable)
+                .map(|release| (listing, release.as_ref()))
+        })
+        .filter(|(_, release)| {
+            release.publisher_slug.as_deref() == Some(slug) && release.yanked.is_none()
+        })
+        .collect();
+    if releases.is_empty() {
+        return Response::error(404, format!("no publisher `{slug}` with listed plugins"));
+    }
+    let display_name = releases
+        .iter()
+        .find_map(|(_, release)| release.publisher.clone())
+        .unwrap_or_else(|| slug.to_owned());
+    let total: u64 = releases
+        .iter()
+        .map(|(listing, _)| download_counts(snapshot, Kind::Plugin, &listing.name).1)
+        .sum();
+    let items: Vec<Value> = releases
+        .iter()
+        .map(|(listing, release)| {
+            let mut item = release_json(release);
+            item["deprecated"] = listing.deprecated.clone().unwrap_or(Value::Null);
+            item["downloads"] = downloads_json(snapshot, Kind::Plugin, &listing.name);
+            item
+        })
+        .collect();
+    Response::json(
+        200,
+        LIST_MAX_AGE,
+        json!({"seq": snapshot.head.seq, "slug": slug, "display_name": display_name, "plugins": items.len(), "downloads": total, "items": items}),
     )
 }
 
@@ -808,5 +850,48 @@ mod tests {
         assert!(body["items"][0]["downloads"].is_null());
         assert_eq!(get(&snapshot, "/v1/stats", &[]).0, 404);
         assert_eq!(get(&snapshot, "/v1/plugins/duckdb/stats", &[]).0, 404);
+    }
+
+    #[tokio::test]
+    async fn publisher_pages_list_a_publishers_plugins() {
+        let store = store_with(
+            &[
+                Version {
+                    kind: Kind::Plugin,
+                    name: "acme-crm",
+                    version: "1.0.0",
+                    entry: plugin_entry(
+                        "acme-crm",
+                        "1.0.0",
+                        json!({"source": "community", "publisher": "Acme Inc.", "publisher_slug": "acme"}),
+                    ),
+                },
+                Version {
+                    kind: Kind::Plugin,
+                    name: "acme-mail",
+                    version: "0.1.0",
+                    entry: plugin_entry(
+                        "acme-mail",
+                        "0.1.0",
+                        json!({"source": "community", "publisher": "Acme Inc.", "publisher_slug": "acme"}),
+                    ),
+                },
+                Version {
+                    kind: Kind::Plugin,
+                    name: "slack",
+                    version: "0.2.0",
+                    entry: plugin_entry("slack", "0.2.0", json!({})),
+                },
+            ],
+            4,
+        );
+        let snapshot = load(&store, None).await.unwrap().unwrap();
+        let (status, body) = get(&snapshot, "/v1/publishers/acme", &[]);
+        assert_eq!(status, 200);
+        assert_eq!(body["display_name"], "Acme Inc.");
+        assert_eq!(names(&body), ["acme-crm@1.0.0", "acme-mail@0.1.0"]);
+        let (_, official) = get(&snapshot, "/v1/publishers/graphrt", &[]);
+        assert_eq!(names(&official), ["slack@0.2.0"]);
+        assert_eq!(get(&snapshot, "/v1/publishers/nobody", &[]).0, 404);
     }
 }

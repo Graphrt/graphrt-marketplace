@@ -93,3 +93,276 @@ impl ObjectStore for MemoryStore {
         Ok(self.objects.get(key).cloned())
     }
 }
+
+/// How a write may replace what is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteCondition {
+    /// Whatever is there.
+    Any,
+    /// Only when nothing is there (a claim).
+    Absent,
+    /// Only when the object still has this ETag (read, change, write).
+    Matches(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WriteError {
+    #[error("{key} changed or exists already")]
+    Conflict { key: String },
+    #[error("writing {key}: {message}")]
+    Failed { key: String, message: String },
+}
+
+/// What an uploaded object is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectInfo {
+    pub size: u64,
+    /// Base64 sha256 S3 checked on upload, when the upload sent one.
+    pub checksum_sha256: Option<String>,
+}
+
+/// The writes of the publisher API, all under `publish/` of the bucket prefix (`v1/publish/*`, the
+/// only place the Lambda's role may write).
+pub trait PublishStore: Send + Sync {
+    /// The object and its ETag, `None` when missing.
+    fn get_tagged(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<Option<(Vec<u8>, String)>, StoreError>> + Send;
+    fn put(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        condition: WriteCondition,
+    ) -> impl Future<Output = Result<(), WriteError>> + Send;
+    /// Size and checksum of an object, `None` when missing.
+    fn head(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<Option<ObjectInfo>, StoreError>> + Send;
+    /// A URL that accepts one `PUT` of exactly `size` bytes with this base64 sha256, for `expires`.
+    fn presign_put(
+        &self,
+        key: &str,
+        size: u64,
+        sha256_base64: &str,
+        expires: std::time::Duration,
+    ) -> impl Future<Output = Result<String, StoreError>> + Send;
+}
+
+impl PublishStore for S3Store {
+    async fn get_tagged(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, StoreError> {
+        let full_key = format!("{}{}", self.prefix, key);
+        match self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&full_key)
+            .send()
+            .await
+        {
+            Ok(output) => {
+                let etag = output.e_tag().unwrap_or_default().to_owned();
+                let bytes = output
+                    .body
+                    .collect()
+                    .await
+                    .map_err(|error| StoreError::Read {
+                        key: full_key.clone(),
+                        message: error.to_string(),
+                    })?;
+                Ok(Some((bytes.into_bytes().to_vec(), etag)))
+            }
+            Err(SdkError::ServiceError(service_error))
+                if matches!(service_error.err(), GetObjectError::NoSuchKey(_))
+                    || service_error.raw().status().as_u16() == 403 =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(StoreError::Read {
+                key: full_key,
+                message: aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
+            }),
+        }
+    }
+
+    async fn put(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        condition: WriteCondition,
+    ) -> Result<(), WriteError> {
+        let full_key = format!("{}{}", self.prefix, key);
+        let mut request = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(&full_key)
+            .content_type("application/json")
+            .body(bytes.into());
+        request = match &condition {
+            WriteCondition::Any => request,
+            WriteCondition::Absent => request.if_none_match("*"),
+            WriteCondition::Matches(etag) => request.if_match(etag),
+        };
+        match request.send().await {
+            Ok(_) => Ok(()),
+            Err(SdkError::ServiceError(service_error))
+                if matches!(service_error.raw().status().as_u16(), 409 | 412) =>
+            {
+                Err(WriteError::Conflict { key: full_key })
+            }
+            Err(error) => Err(WriteError::Failed {
+                key: full_key,
+                message: aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
+            }),
+        }
+    }
+
+    async fn head(&self, key: &str) -> Result<Option<ObjectInfo>, StoreError> {
+        let full_key = format!("{}{}", self.prefix, key);
+        match self
+            .client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(&full_key)
+            .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled)
+            .send()
+            .await
+        {
+            Ok(output) => Ok(Some(ObjectInfo {
+                size: u64::try_from(output.content_length().unwrap_or(0)).unwrap_or(0),
+                checksum_sha256: output.checksum_sha256().map(str::to_owned),
+            })),
+            Err(SdkError::ServiceError(service_error))
+                if matches!(service_error.raw().status().as_u16(), 403 | 404) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(StoreError::Read {
+                key: full_key,
+                message: aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
+            }),
+        }
+    }
+
+    async fn presign_put(
+        &self,
+        key: &str,
+        size: u64,
+        sha256_base64: &str,
+        expires: std::time::Duration,
+    ) -> Result<String, StoreError> {
+        let full_key = format!("{}{}", self.prefix, key);
+        let failed = |message: String| StoreError::Read {
+            key: full_key.clone(),
+            message,
+        };
+        let config = aws_sdk_s3::presigning::PresigningConfig::expires_in(expires)
+            .map_err(|error| failed(error.to_string()))?;
+        let request = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(&full_key)
+            .content_length(i64::try_from(size).map_err(|error| failed(error.to_string()))?)
+            .content_type("application/gzip")
+            .checksum_sha256(sha256_base64)
+            .presigned(config)
+            .await
+            .map_err(|error| failed(aws_sdk_s3::error::DisplayErrorContext(&error).to_string()))?;
+        Ok(request.uri().to_owned())
+    }
+}
+
+/// Key -> (bytes, write number).
+type SharedObjects = std::sync::Arc<std::sync::Mutex<HashMap<String, (Vec<u8>, u64)>>>;
+
+/// A store tests can share and change (reads, conditional writes, fake presigned uploads).
+#[derive(Default, Clone)]
+pub struct SharedMemoryStore {
+    objects: SharedObjects,
+    writes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl SharedMemoryStore {
+    /// Stores bytes as an upload would (also used for the presigned upload in tests).
+    pub fn insert(&self, key: &str, bytes: Vec<u8>) {
+        let version = self
+            .writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if let Ok(mut objects) = self.objects.lock() {
+            objects.insert(key.to_owned(), (bytes, version));
+        }
+    }
+
+    pub fn read(&self, key: &str) -> Option<Vec<u8>> {
+        self.objects
+            .lock()
+            .ok()?
+            .get(key)
+            .map(|(bytes, _)| bytes.clone())
+    }
+}
+
+impl ObjectStore for SharedMemoryStore {
+    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.read(key))
+    }
+}
+
+impl PublishStore for SharedMemoryStore {
+    async fn get_tagged(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, StoreError> {
+        Ok(self.objects.lock().ok().and_then(|objects| {
+            objects
+                .get(key)
+                .map(|(bytes, version)| (bytes.clone(), format!("\"{version}\"")))
+        }))
+    }
+
+    async fn put(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        condition: WriteCondition,
+    ) -> Result<(), WriteError> {
+        let conflict = || WriteError::Conflict {
+            key: key.to_owned(),
+        };
+        let current = self.objects.lock().ok().and_then(|objects| {
+            objects
+                .get(key)
+                .map(|(_, version)| format!("\"{version}\""))
+        });
+        match (&condition, &current) {
+            (WriteCondition::Absent, Some(_)) => return Err(conflict()),
+            (WriteCondition::Matches(etag), Some(now)) if etag != now => return Err(conflict()),
+            (WriteCondition::Matches(_), None) => return Err(conflict()),
+            _ => {}
+        }
+        self.insert(key, bytes);
+        Ok(())
+    }
+
+    async fn head(&self, key: &str) -> Result<Option<ObjectInfo>, StoreError> {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        Ok(self.read(key).map(|bytes| ObjectInfo {
+            size: bytes.len() as u64,
+            checksum_sha256: Some(
+                base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&bytes)),
+            ),
+        }))
+    }
+
+    async fn presign_put(
+        &self,
+        key: &str,
+        size: u64,
+        _sha256_base64: &str,
+        _expires: std::time::Duration,
+    ) -> Result<String, StoreError> {
+        Ok(format!("https://upload.test/{key}?size={size}"))
+    }
+}
