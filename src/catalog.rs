@@ -45,6 +45,10 @@ pub struct Release {
     pub description: String,
     pub status: Option<String>,
     pub source: Option<String>,
+    /// The publisher's slug: `publisher_slug` of the entry, `graphrt` for official plugins.
+    pub publisher_slug: Option<String>,
+    /// The publisher's display name.
+    pub publisher: Option<String>,
     pub tos_risk: Option<String>,
     pub permissions: Vec<String>,
     /// Platforms with a build; empty means one build for every platform.
@@ -298,6 +302,10 @@ pub fn release_from_signed(
         description: text("description").unwrap_or_default(),
         status: text("status"),
         source: text("source"),
+        publisher_slug: text("publisher_slug").or_else(|| {
+            (text("source").as_deref() == Some("official")).then(|| "graphrt".to_owned())
+        }),
+        publisher: text("publisher"),
         tos_risk: text("tos_risk"),
         permissions: keys("permissions"),
         platforms: keys("platforms"),

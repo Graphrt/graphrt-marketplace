@@ -6,5 +6,7 @@
 pub mod api;
 pub mod cache;
 pub mod catalog;
+pub mod identity;
 pub mod model;
+pub mod publish;
 pub mod store;

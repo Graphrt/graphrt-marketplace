@@ -72,3 +72,27 @@ release asset, read once a day. No IP address, user id or anything about who dow
   `last_30_days`, `versions` (`{"<version>": {"total", "platforms": {"<platform>": n}}}`) and `daily`
   (`[{"date", "count"}]`, up to 90 days).
 - `404` before statistics are published.
+
+## Publishers
+
+### `GET /v1/publishers/<slug>`
+
+A publisher's display name and the current stable version of each of its plugins (`items`, like a list), with the
+total `downloads`. From the signed statements (`publisher_slug`); official plugins are under `graphrt`.
+
+### Publisher API (`/v1/publish/...`)
+
+Third-party publishers submit plugin versions for review (`graphrt plugin publish` does this). Every request needs
+`Authorization: Bearer <graphrt collab access token>` (an account of collab.graphrt.com); the marketplace asks
+collab `/v1/me` who it is and never stores the token. Answers are `no-store`.
+
+| Request | What it does |
+|---------|--------------|
+| `GET /v1/publish/me` | The account and its publishers (`status` `pending` until Graphrt approves the publisher at its first review) |
+| `POST /v1/publish/submissions` | `{"publisher", "publisher_name" (first time), "name", "version", "size_bytes", "sha256"}`: claims the publisher slug and the plugin name for this account (first come; official names refused), records the submission (`uploading`) and answers with a presigned `upload` (`PUT`, exact `content-length` and `x-amz-checksum-sha256`, 15 minutes) |
+| `POST /v1/publish/submissions/<id>/complete` | Checks the upload's size and sha256 and queues it for review (`pending`) |
+| `GET /v1/publish/submissions`, `GET /v1/publish/submissions/<id>` | The account's submissions: `uploading`, `pending`, `in_review` (`review_url`: the draft pull request), `approved`, `rejected` (`note`) |
+
+Uploads stay in a quarantine that is never served. Graphrt reviews each version in a pull request of
+Graphrt/graphrt-plugins; the release workflow re-packs and signs what was reviewed and serves the tarball under
+`/blobs/tarballs/`. Publisher keys are never trusted (D12). At most 10 submissions per account wait at a time.
