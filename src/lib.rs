@@ -4,9 +4,11 @@
 //! service only reads and indexes them. Clients trust the Graphrt release key, never this server.
 
 pub mod api;
+pub mod bedrock;
 pub mod cache;
 pub mod catalog;
 pub mod identity;
 pub mod model;
 pub mod publish;
+pub mod search;
 pub mod store;

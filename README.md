@@ -14,12 +14,15 @@ indexes and serves them. It holds no key and cannot change what gets installed: 
 ```text
 plugins.graphrt.com (CloudFront)
   /v1/*     -> HTTP API -> Lambda (Rust, arm64, read only on s3://graphrt-marketplace-<account>/v1/*)
+  /v1/search (POST) -> the same Lambda; embeds the sentence on Bedrock (Cohere Embed Multilingual v3, ap-southeast-1)
   /blobs/*  -> S3 v1/blobs/* (icons, detail files; immutable)
 
 s3://graphrt-marketplace-<account>/v1/
   head.json                     {"head": "<signed text>", "signature": "<minisign>"}
   statements/<sha256>.json      {"statement": "<signed text>", "signature": "<minisign>"}
   blobs/icons/*, blobs/details/*
+  search/current.json           signed manifest of the vector index (written by graphrt-plugins' CI)
+  search/<model>/<seq>.bin      its int8 vectors
 ```
 
 Tarballs stay on GitHub Releases (D4); each statement pins their sha256.
@@ -27,7 +30,8 @@ Tarballs stay on GitHub Releases (D4); each statement pins their sha256.
 ## API
 
 See [docs/api.md](docs/api.md). `GET /v1/head`, `GET /v1/plugins?q=...`, `GET /v1/plugins/<name>`,
-`GET /v1/plugins/<name>/<version>`, the same under `/v1/skills`, and `GET /v1/healthz`.
+`GET /v1/plugins/<name>/<version>`, the same under `/v1/skills`, `POST /v1/search` (which plugins fit a sentence) and
+`GET /v1/healthz`.
 
 ## Develop
 
