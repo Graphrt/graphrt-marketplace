@@ -49,6 +49,65 @@ Every pinned version, newest first, plus the head's `stable`, `beta` and `deprec
 
 One version: `{"kind", "name", "version", "channel", "yanked", "statement", "signature"}`. Cached 1 h.
 
+## `POST /v1/search`
+
+Which plugins (or skills) fit a sentence. JSON body, at most 2 KB, never cached (`Cache-Control: no-store`):
+
+```json
+{"q": "tiap pagi cari 10 bisnis di Lampung dan kirim sapaan lewat WhatsApp",
+ "k": 8, "kind": "plugin", "channel": "stable", "platform": "linux-x64", "app_version": "0.4.0"}
+```
+
+`q` is required, 1 to 512 bytes. `k` is 1 to 20 (default 8), `kind` is `plugin` (default) or `skill`; `channel`,
+`platform` and `app_version` filter like `GET /v1/plugins`. Yanked versions are never returned.
+
+```json
+{"seq": 12, "mode": "semantic", "model": "cohere.embed-multilingual-v3", "took_ms": 41,
+ "items": [{"kind": "plugin", "name": "google-maps-scraper", "version": "0.2.2", "channel": "stable",
+            "yanked": null, "deprecated": null, "downloads": null,
+            "score": 0.81, "reason": {"field": "steps", "text": "Search places on Google Maps"},
+            "statement": "<graphrt.release/1 text>", "signature": "<minisign>"}]}
+```
+
+- Items are the items of `GET /v1/plugins` (same `statement` and `signature`, to be verified against the head
+  exactly like a listing) plus `score` and `reason`. Best match first.
+- `score` (0 to 1) and `reason` are unsigned display data, like `total`: they order and explain, they never
+  decide what is installed. `reason.text` is at most 80 characters of the part of the entry that matched best
+  (`field` is `name`, `description` or the name of an indexed text such as `overview`, `steps`, `terms`).
+- `mode` is `semantic` when the sentence was embedded and compared with the vector index, `lexical` when the
+  embedding service failed (or took over 2.5 s) or there is no valid vector index yet: then BM25 over names,
+  descriptions and the indexed texts answers, and `model` is `null`. Both are normal answers (`200`).
+- Scores below a floor are dropped, so a sentence that fits nothing can answer `items: []`. The floor cannot tell
+  every sentence that needs no plugin from a weak match; treat low scores as hints.
+- A plugin whose name is said in the sentence ("slack", "xendit") always ranks high, in both modes.
+- Errors: `400` (`q`, `k`, `kind`, `channel` or `app_version` invalid, or the body is not JSON; the message never
+  repeats what was sent), `413` over 2 KB, `503` before the first head. `GET /v1/search` is `405`.
+- Throttle: about 5 requests per second (burst 20) on this route.
+
+**Privacy.** The sentence is read from the body, embedded and ranked, and forgotten: it is not stored, not written
+to any log (the service logs `mode`, `took_ms` and the number of results) and not in a URL. The Lambda keeps a
+memory-only cache of the last 1000 embeddings keyed by a sha256 of the model and the normalised sentence. In
+`semantic` mode the sentence (normalised: lower case, no punctuation) is sent to Amazon Bedrock in
+ap-southeast-1 in the Graphrt AWS account. CloudFront's access log, which exists for every request, keeps the
+IP address and the request line (`POST /v1/search`, no sentence) for 7 days.
+
+**Vector index.** Written by graphrt-plugins' CI, read from S3 and cached in the Lambda's memory:
+`v1/search/current.json` is `{"search": "<manifest text>", "signature": "<minisign>"}` and
+`v1/search/<model-id>/<head-seq>.bin` holds the int8 vectors. The manifest text is JSON:
+
+```json
+{"model": "cohere.embed-multilingual-v3", "dim": 1024, "head_seq": 12, "bin_sha256": "<hex>",
+ "plugins": [{"name": "bmkg", "version": "0.2.0", "statement_sha256": "<hex>",
+              "fields": [{"field": "overview", "text_sha256": "<hex>", "offset": 0, "text": "<embedded text>"}]}]}
+```
+
+`offset` is a byte offset into the .bin file (`dim` bytes per vector), `text` is the text that was embedded (it
+feeds BM25 and `reason`). The signature's trusted comment is
+`graphrt search model=<id> head_seq=<n> sha256=<sha256 of the manifest text>`. The service holds no key: it checks
+that the comment names this manifest, that the .bin matches `bin_sha256`, that every offset is inside it, and
+that each entry's `statement_sha256` is pinned by the head (an entry that is not is ignored). A manifest that
+fails a check is ignored and the service answers in `lexical` mode.
+
 ## `GET /v1/healthz`
 
 `{"ok": true, "version": "<service version>", "seq": <head seq or null>, "expires_at", "plugins", "skills", "dropped"}`.

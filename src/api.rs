@@ -77,6 +77,9 @@ pub fn handle(
     if rest == ["healthz"] {
         return health(snapshot);
     }
+    if rest == ["search"] {
+        return Response::error(405, "search takes a POST with a JSON body, see docs/api.md");
+    }
     let Some(snapshot) = snapshot else {
         return Response::error(503, "no marketplace head is published yet");
     };
@@ -136,7 +139,7 @@ fn health(snapshot: Option<&Snapshot>) -> Response {
     Response::json(200, ERROR_MAX_AGE, body)
 }
 
-fn release_json(release: &Release) -> Value {
+pub(crate) fn release_json(release: &Release) -> Value {
     json!({
         "kind": release.kind.as_str(),
         "name": release.name,
@@ -156,9 +159,9 @@ enum Sort {
     Downloads,
 }
 
-struct Filters {
+pub(crate) struct Filters {
     query: Option<String>,
-    channel: Channel,
+    pub(crate) channel: Channel,
     status: Option<String>,
     source: Option<String>,
     tos_risk: Option<String>,
@@ -171,7 +174,7 @@ struct Filters {
     offset: usize,
 }
 
-fn parse_filters(query: &HashMap<String, String>) -> Result<Filters, String> {
+pub(crate) fn parse_filters(query: &HashMap<String, String>) -> Result<Filters, String> {
     let text = |key: &str| {
         query
             .get(key)
@@ -267,7 +270,7 @@ fn relevance(release: &Release, query: &str) -> u32 {
     0
 }
 
-fn matches(release: &Release, filters: &Filters) -> bool {
+pub(crate) fn matches(release: &Release, filters: &Filters) -> bool {
     let same = |wanted: &Option<String>, actual: &Option<String>| {
         wanted
             .as_ref()
@@ -316,7 +319,7 @@ fn download_counts(snapshot: &Snapshot, kind: Kind, name: &str) -> (u64, u64) {
 }
 
 /// The download counts a list item carries (unsigned display data), or null without statistics.
-fn downloads_json(snapshot: &Snapshot, kind: Kind, name: &str) -> Value {
+pub(crate) fn downloads_json(snapshot: &Snapshot, kind: Kind, name: &str) -> Value {
     match stats_entry(snapshot, kind, name) {
         None => Value::Null,
         Some(entry) => json!({

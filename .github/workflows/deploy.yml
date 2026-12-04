@@ -173,6 +173,12 @@ jobs:
           if [ "$(jq -r .seq <<<"$health")" != "null" ]; then
             curl -fsS --max-time 20 "$base/v1/head?deploy=$GITHUB_RUN_ID" | jq -e '.head and .signature' >/dev/null
             curl -fsS --max-time 20 "$base/v1/plugins?limit=1&deploy=$GITHUB_RUN_ID" | jq -e '.items | length == 1' >/dev/null
+            # Search must answer in either mode (lexical until the vector index is in S3); a failing Bedrock is
+            # not a failed deploy.
+            search="$(curl -fsS --max-time 20 -X POST -H 'content-type: application/json' \
+              --data '{"q":"send a message to a team chat","k":1}' "$base/v1/search")"
+            jq -e '(.mode == "semantic" or .mode == "lexical") and (.items | type == "array")' <<<"$search" >/dev/null
+            echo "search answered in mode $(jq -r .mode <<<"$search")"
           else
             echo "no head published yet; skipped the catalog routes"
           fi

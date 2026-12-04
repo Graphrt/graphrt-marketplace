@@ -1,0 +1,600 @@
+{
+ "note": "Kalimat permintaan buat uji pencarian plugin. expected = plugin katalog yang harus ada di top-k. lang: id, en, mix. Dibuat dari katalog index-v2.json per 2026-12-04 (159 plugin). Ditulis tangan, belum dari log pengguna; tambahkan kalimat nyata dari pengguna sebelum angka dipakai buat keputusan.",
+ "cases": [
+  {
+   "id": 1,
+   "lang": "id",
+   "q": "tiap jam 10 pagi scrape 10 bisnis di Bandar Lampung, bikin sapaan soft dan warm, kirim lewat WhatsApp browser",
+   "expected": [
+    "google-maps-scraper",
+    "whatsapp-web"
+   ]
+  },
+  {
+   "id": 2,
+   "lang": "id",
+   "q": "cari toko bunga di Surabaya yang punya nomor telepon",
+   "expected": [
+    "google-maps-scraper"
+   ]
+  },
+  {
+   "id": 3,
+   "lang": "id",
+   "q": "hitung ongkos kirim paket 2 kg dari Bandung ke Medan",
+   "expected": [
+    "rajaongkir",
+    "biteship",
+    "shipper"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 4,
+   "lang": "id",
+   "q": "kabari saya kalau ada gempa di atas 5 skala richter",
+   "expected": [
+    "bmkg"
+   ]
+  },
+  {
+   "id": 5,
+   "lang": "id",
+   "q": "cek apakah tanggal 17 Agustus tahun depan hari libur",
+   "expected": [
+    "libur-nasional"
+   ]
+  },
+  {
+   "id": 6,
+   "lang": "id",
+   "q": "bikin kode QR buat menu restoran",
+   "expected": [
+    "qr-code"
+   ]
+  },
+  {
+   "id": 7,
+   "lang": "id",
+   "q": "ubah rekaman rapat jadi teks lengkap dengan siapa yang bicara",
+   "expected": [
+    "assemblyai",
+    "deepgram",
+    "openai-audio"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 8,
+   "lang": "id",
+   "q": "hapus latar belakang foto produk",
+   "expected": [
+    "image-matting",
+    "ideogram"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 9,
+   "lang": "id",
+   "q": "buatkan invoice untuk pelanggan dengan logo toko saya",
+   "expected": [
+    "document-templates"
+   ]
+  },
+  {
+   "id": 10,
+   "lang": "id",
+   "q": "baca semua halaman PDF kontrak lalu ambil tanggal jatuh tempo",
+   "expected": [
+    "pdf-tools"
+   ]
+  },
+  {
+   "id": 11,
+   "lang": "id",
+   "q": "terjemahkan ulasan pelanggan dari bahasa Inggris ke Indonesia",
+   "expected": [
+    "deepl",
+    "google-translate"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 12,
+   "lang": "id",
+   "q": "pantau berita soal kenaikan harga BBM tiap pagi",
+   "expected": [
+    "news-api",
+    "rss-reader",
+    "web-search"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 13,
+   "lang": "id",
+   "q": "gabungkan file Excel penjualan dengan CSV transaksi lalu hitung total per bulan",
+   "expected": [
+    "duckdb",
+    "excel-csv"
+   ]
+  },
+  {
+   "id": 14,
+   "lang": "id",
+   "q": "kirim laporan mingguan ke grup tim lewat Slack",
+   "expected": [
+    "slack"
+   ]
+  },
+  {
+   "id": 15,
+   "lang": "id",
+   "q": "catat setiap pesanan baru dari toko Shopee ke Google Sheets",
+   "expected": [
+    "shopee-api",
+    "google-sheets"
+   ]
+  },
+  {
+   "id": 16,
+   "lang": "id",
+   "q": "tagih pelanggan lewat link pembayaran virtual account atau QRIS",
+   "expected": [
+    "xendit",
+    "midtrans"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 17,
+   "lang": "id",
+   "q": "kirim pengingat jadwal ke pelanggan lewat WhatsApp resmi",
+   "expected": [
+    "whatsapp-api",
+    "fonnte",
+    "wablas",
+    "qontak"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 18,
+   "lang": "id",
+   "q": "cek stok dan harga produk di Tokopedia dan Lazada",
+   "expected": [
+    "lazada"
+   ]
+  },
+  {
+   "id": 19,
+   "lang": "id",
+   "q": "ringkas isi halaman web kompetitor tiap Senin",
+   "expected": [
+    "web-browser"
+   ]
+  },
+  {
+   "id": 20,
+   "lang": "id",
+   "q": "ambil data jumlah penduduk per provinsi dari BPS",
+   "expected": [
+    "bps",
+    "wilayah-indonesia"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 21,
+   "lang": "id",
+   "q": "daftar kode kecamatan dan kelurahan di Jawa Barat",
+   "expected": [
+    "wilayah-indonesia"
+   ]
+  },
+  {
+   "id": 22,
+   "lang": "id",
+   "q": "jadwalkan rapat dan cari waktu kosong semua peserta",
+   "expected": [
+    "google-calendar",
+    "microsoft-graph",
+    "calendly"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 23,
+   "lang": "id",
+   "q": "isi template presentasi bulanan dengan angka dari laporan",
+   "expected": [
+    "pptx-template"
+   ]
+  },
+  {
+   "id": 24,
+   "lang": "id",
+   "q": "posting video pendek ke TikTok dan Reels secara otomatis",
+   "expected": [
+    "social-publisher",
+    "tiktok-api",
+    "short-video"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 25,
+   "lang": "id",
+   "q": "balas komentar di Instagram dan pesan masuk di Facebook page",
+   "expected": [
+    "meta-api"
+   ]
+  },
+  {
+   "id": 26,
+   "lang": "id",
+   "q": "laporan performa iklan Facebook dan Instagram minggu lalu",
+   "expected": [
+    "meta-ads"
+   ]
+  },
+  {
+   "id": 27,
+   "lang": "id",
+   "q": "berapa kurs dolar ke rupiah hari ini",
+   "expected": [
+    "currency-rates"
+   ]
+  },
+  {
+   "id": 28,
+   "lang": "id",
+   "q": "harga Bitcoin dan Ethereum, kasih tahu kalau turun 5 persen",
+   "expected": [
+    "coingecko"
+   ]
+  },
+  {
+   "id": 29,
+   "lang": "id",
+   "q": "prakiraan cuaca besok di Yogyakarta, kirim ke Telegram",
+   "expected": [
+    "open-meteo",
+    "bmkg",
+    "telegram-bot"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 30,
+   "lang": "id",
+   "q": "cek apakah alamat email di daftar ini valid sebelum kirim kampanye",
+   "expected": [
+    "zerobounce",
+    "hunter"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 31,
+   "lang": "en",
+   "q": "scrape business phone numbers from Google Maps for plumbers in Jakarta",
+   "expected": [
+    "google-maps-scraper"
+   ]
+  },
+  {
+   "id": 32,
+   "lang": "en",
+   "q": "when a new GitHub issue is opened, create a task in Linear",
+   "expected": [
+    "github",
+    "linear"
+   ]
+  },
+  {
+   "id": 33,
+   "lang": "en",
+   "q": "transcribe a podcast episode and summarise it",
+   "expected": [
+    "assemblyai",
+    "deepgram",
+    "openai-audio",
+    "youtube-transcript"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 34,
+   "lang": "en",
+   "q": "query our Postgres orders table and post a daily revenue chart",
+   "expected": [
+    "postgres",
+    "ui-render"
+   ]
+  },
+  {
+   "id": 35,
+   "lang": "en",
+   "q": "convert a folder of photos to webp and compress them",
+   "expected": [
+    "image-tools"
+   ]
+  },
+  {
+   "id": 36,
+   "lang": "en",
+   "q": "extract the audio track from a video and trim the first ten seconds",
+   "expected": [
+    "ffmpeg"
+   ]
+  },
+  {
+   "id": 37,
+   "lang": "en",
+   "q": "find leads at fintech companies and verify their work email",
+   "expected": [
+    "apollo",
+    "hunter",
+    "zerobounce"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 38,
+   "lang": "en",
+   "q": "generate a product video from a still image",
+   "expected": [
+    "kling",
+    "runway",
+    "luma-ai",
+    "google-veo",
+    "minimax-video",
+    "replicate-video"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 39,
+   "lang": "en",
+   "q": "watch a downloads folder and process every new file",
+   "expected": [
+    "file-watcher",
+    "local-files"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 40,
+   "lang": "en",
+   "q": "deploy the latest build and tell me if the pipeline fails",
+   "expected": [
+    "vercel",
+    "github",
+    "gitlab"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 41,
+   "lang": "en",
+   "q": "store text chunks as vectors and search them by meaning",
+   "expected": [
+    "pinecone",
+    "qdrant",
+    "chroma",
+    "weaviate",
+    "embeddings"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 42,
+   "lang": "en",
+   "q": "reply to unread customer emails in Gmail with a draft",
+   "expected": [
+    "gmail-api"
+   ]
+  },
+  {
+   "id": 43,
+   "lang": "mix",
+   "q": "ambil semua review baru di Google Business Profile lalu bikin draft balasannya",
+   "expected": [
+    "google-business-profile-api"
+   ]
+  },
+  {
+   "id": 44,
+   "lang": "mix",
+   "q": "kalau ada error baru di Sentry, bikin ticket di Jira dan kabari channel Discord",
+   "expected": [
+    "sentry",
+    "jira",
+    "discord"
+   ]
+  },
+  {
+   "id": 45,
+   "lang": "mix",
+   "q": "export data customer dari HubSpot ke file CSV tiap akhir bulan",
+   "expected": [
+    "hubspot",
+    "excel-csv"
+   ]
+  },
+  {
+   "id": 46,
+   "lang": "mix",
+   "q": "bikin thumbnail dan caption otomatis buat konten TikTok Shop saya",
+   "expected": [
+    "tiktok-shop-api",
+    "image-tools",
+    "ideogram"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 47,
+   "lang": "id",
+   "q": "lacak resi paket pelanggan dan kabari statusnya",
+   "expected": [
+    "shipper",
+    "biteship",
+    "rajaongkir"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 48,
+   "lang": "id",
+   "q": "baca teks dari foto nota belanja",
+   "expected": [
+    "ocr-tesseract",
+    "google-vision"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 49,
+   "lang": "id",
+   "q": "catat notulen rapat Zoom dan kirim ringkasannya ke email",
+   "expected": [
+    "meeting-notes",
+    "zoom",
+    "email"
+   ],
+   "any_of": true
+  },
+  {
+   "id": 50,
+   "lang": "id",
+   "q": "tulis balasan sopan untuk keluhan pelanggan",
+   "expected": [],
+   "note": "tidak butuh plugin; hasil kosong atau skor rendah itu benar"
+  },
+  {
+   "id": 51,
+   "lang": "en",
+   "q": "Look up the Wikipedia page summary for Jakarta and write a two sentence summary of it",
+   "expected": [
+    "wikipedia"
+   ],
+   "note": "dari live_eval.rs"
+  },
+  {
+   "id": 52,
+   "lang": "en",
+   "q": "Get the latest US dollar to Indonesian rupiah exchange rate and write one sentence about it",
+   "expected": [
+    "currency-rates"
+   ],
+   "note": "dari live_eval.rs"
+  },
+  {
+   "id": 53,
+   "lang": "en",
+   "q": "Write a polite reply to a customer complaint that I paste in",
+   "expected": [],
+   "note": "dari live_eval.rs; tanpa plugin"
+  },
+  {
+   "id": 54,
+   "lang": "en",
+   "q": "Write three Instagram caption ideas for a product I describe",
+   "expected": [],
+   "note": "dari live_eval.rs; tanpa plugin"
+  },
+  {
+   "id": 55,
+   "lang": "en",
+   "q": "Take my meeting notes and turn them into a list of action items with owners",
+   "expected": [],
+   "note": "dari live_eval.rs; tanpa plugin"
+  },
+  {
+   "id": 56,
+   "lang": "id",
+   "q": "ringkas catatan rapat yang saya tempel jadi poin tindakan beserta penanggung jawabnya",
+   "expected": [],
+   "note": "tanpa plugin"
+  },
+  {
+   "id": 57,
+   "lang": "id",
+   "q": "Tiap tanggal 3 jam 9 pagi saya perlu report CRM bulanan di lima negara. Datanya dari file Excel ringkasan per negara dan export transaksi mentah. Angka dicek dulu sebelum narasi dibuat, hasil akhirnya deck PowerPoint dengan layout sama seperti bulan lalu",
+   "expected": [
+    "excel-csv",
+    "duckdb",
+    "pptx-template"
+   ],
+   "note": "bentuk dari uji builder 4 Des (REPORT.md), kalimat ditulis ulang tanpa merek atau data klien"
+  },
+  {
+   "id": 58,
+   "lang": "en",
+   "q": "I want a monthly report on how our CRM channels performed. We have an Excel file with the numbers per country",
+   "expected": [
+    "excel-csv"
+   ],
+   "note": "bentuk dari uji builder 4 Des (REPORT.md), kalimat ditulis ulang tanpa merek atau data klien"
+  },
+  {
+   "id": 59,
+   "lang": "en",
+   "q": "Also use the raw transactions CSV to count customers per segment. It has customer emails and phone numbers, those must never reach the AI",
+   "expected": [
+    "duckdb",
+    "excel-csv"
+   ],
+   "note": "bentuk dari uji builder 4 Des (REPORT.md), kalimat ditulis ulang tanpa merek atau data klien",
+   "any_of": true
+  },
+  {
+   "id": 60,
+   "lang": "en",
+   "q": "Make it run on the 2nd working day of each month at 8 in the morning and ask me to approve the text before anything is saved or emailed",
+   "expected": [],
+   "note": "bentuk dari uji builder 4 Des (REPORT.md), kalimat ditulis ulang tanpa merek atau data klien"
+  },
+  {
+   "id": 61,
+   "lang": "id",
+   "q": "Bikinin saya report bulanan buat tiap negara dong. Datanya dari beberapa sumber, angkanya harus bener, terus ada narasinya",
+   "expected": [],
+   "note": "bentuk dari uji builder 4 Des (REPORT.md), kalimat ditulis ulang tanpa merek atau data klien"
+  },
+  {
+   "id": 62,
+   "lang": "id",
+   "q": "Sumbernya satu file Excel ringkasan dan satu CSV transaksi di satu folder. Bos saya di Slack, kirim tiap awal bulan",
+   "expected": [
+    "excel-csv",
+    "duckdb",
+    "slack"
+   ],
+   "note": "bentuk dari uji builder 4 Des (REPORT.md), kalimat ditulis ulang tanpa merek atau data klien"
+  },
+  {
+   "id": 63,
+   "lang": "id",
+   "q": "Isi deck PowerPoint bulan lalu dengan angka baru dari file Excel performa segmen dan campaign",
+   "expected": [
+    "pptx-template",
+    "excel-csv"
+   ],
+   "note": "bentuk dari uji builder 4 Des (REPORT.md), kalimat ditulis ulang tanpa merek atau data klien"
+  },
+  {
+   "id": 64,
+   "lang": "mix",
+   "q": "cek total Email + WA harus sama dengan total CRM dari export transaksi CSV, kalau ada negara yang kosong kasih tahu saya",
+   "expected": [
+    "duckdb",
+    "excel-csv"
+   ],
+   "note": "bentuk dari uji builder 4 Des (REPORT.md), kalimat ditulis ulang tanpa merek atau data klien"
+  }
+ ]
+}

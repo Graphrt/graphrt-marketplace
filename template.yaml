@@ -123,6 +123,8 @@ Resources:
           MARKETPLACE_PREFIX: v1/
           MARKETPLACE_REFRESH_SECONDS: '30'
           COLLAB_URL: https://collab.graphrt.com
+          # Cohere Embed Multilingual v3 for POST /v1/search; the role may invoke only that model.
+          BEDROCK_REGION: ap-southeast-1
           RUST_LOG: info
       Events:
         Api:
@@ -131,6 +133,13 @@ Resources:
             ApiId: !Ref HttpApi
             Path: /v1/{proxy+}
             Method: GET
+        # Plugin search: its own route, so it has its own throttle (HttpApi RouteSettings) and nothing else changes.
+        Search:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /v1/search
+            Method: POST
         Publish:
           Type: HttpApi
           Properties:
@@ -146,6 +155,11 @@ Resources:
       DefaultRouteSettings:
         ThrottlingBurstLimit: 200
         ThrottlingRateLimit: 100
+      # Each search may call Bedrock (about US$ 0.000006): 5 per second, burst 20, bounds what a flood can cost.
+      RouteSettings:
+        POST /v1/search:
+          ThrottlingBurstLimit: 20
+          ThrottlingRateLimit: 5
 
   BlobsOriginAccessControl:
     Type: AWS::CloudFront::OriginAccessControl
@@ -216,6 +230,18 @@ Resources:
           Prefix: cloudfront/
           IncludeCookies: false
         CacheBehaviors:
+          # Plugin search: a POST whose body is the sentence. Never cached, and the sentence is not in the URL, so
+          # it is in no access log. Listed before /v1/publish/* only to keep the API routes together.
+          - PathPattern: /v1/search
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            # Managed-CachingDisabled
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            # Managed-AllViewerExceptHostHeader
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
           # The publisher API: per account, never cached, all methods, the Authorization header passed on.
           - PathPattern: /v1/publish/*
             TargetOriginId: api

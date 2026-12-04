@@ -5,18 +5,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use graphrt_marketplace::api::{self, Body};
+use graphrt_marketplace::bedrock::BedrockEmbedder;
 use graphrt_marketplace::cache::CatalogCache;
 use graphrt_marketplace::identity::CollabIdentity;
 use graphrt_marketplace::publish::{self, PublishContext};
+use graphrt_marketplace::search::SearchEngine;
 use graphrt_marketplace::store::S3Store;
 use lambda_http::{Body as LambdaBody, Error, Request, RequestExt, Response, run, service_fn};
 
 const DEFAULT_REFRESH_SECONDS: u64 = 30;
 const DEFAULT_COLLAB_URL: &str = "https://collab.graphrt.com";
+/// The vector index and the model it names live in this region (Cohere Embed Multilingual v3).
+const DEFAULT_BEDROCK_REGION: &str = "ap-southeast-1";
 
 struct App {
     cache: CatalogCache<S3Store>,
     publish: PublishContext<S3Store, CollabIdentity>,
+    search: SearchEngine<S3Store, BedrockEmbedder>,
 }
 
 #[tokio::main]
@@ -39,11 +44,24 @@ async fn main() -> Result<(), Error> {
         .unwrap_or(DEFAULT_REFRESH_SECONDS);
     let collab_url = std::env::var("COLLAB_URL").unwrap_or_else(|_| DEFAULT_COLLAB_URL.to_owned());
 
+    let bedrock_region =
+        std::env::var("BEDROCK_REGION").unwrap_or_else(|_| DEFAULT_BEDROCK_REGION.to_owned());
+
     let config = aws_config::load_from_env().await;
     let client = aws_sdk_s3::Client::new(&config);
+    let bedrock = aws_sdk_bedrockruntime::Client::from_conf(
+        aws_sdk_bedrockruntime::config::Builder::from(&config)
+            .region(aws_sdk_bedrockruntime::config::Region::new(bedrock_region))
+            .build(),
+    );
     let app = Arc::new(App {
         cache: CatalogCache::new(
             S3Store::new(client.clone(), bucket.clone(), prefix.clone()),
+            Duration::from_secs(refresh_seconds),
+        ),
+        search: SearchEngine::new(
+            S3Store::new(client.clone(), bucket.clone(), prefix.clone()),
+            BedrockEmbedder::new(bedrock),
             Duration::from_secs(refresh_seconds),
         ),
         publish: PublishContext {
@@ -78,7 +96,19 @@ async fn respond(app: &App, request: Request) -> Result<Response<LambdaBody>, Er
             })
         }
     };
-    let answer = if path.starts_with("/v1/publish/") {
+    let answer = if method == "POST" && path == "/v1/search" {
+        match &snapshot {
+            Ok(snapshot) => {
+                let body: &[u8] = request.body().as_ref();
+                app.search.handle(snapshot.as_ref(), body).await
+            }
+            // Search answers are never cached, not even this error.
+            Err(response) => api::Response {
+                max_age: 0,
+                ..response.clone()
+            },
+        }
+    } else if path.starts_with("/v1/publish/") {
         let authorization = request
             .headers()
             .get("authorization")
