@@ -310,4 +310,61 @@ mod tests {
         );
         assert_ne!(report.verdict, Verdict::Clean);
     }
+
+    #[test]
+    fn a_new_program_the_code_starts_is_growth_against_the_baseline() {
+        let plain = testing::plugin_archive("acme-crm", &[]);
+        let base = capabilities_of(&plain).unwrap();
+        let version = |programs: &[&str]| {
+            let calls: String = programs
+                .iter()
+                .map(|program| format!("spawn('{program}', ['-version']);\n"))
+                .collect();
+            testing::plugin_archive(
+                "acme-crm",
+                &[(
+                    "plugin.mjs",
+                    &format!(
+                        "import {{ spawn }} from 'node:child_process';\nexport function run() {{\n{calls}}}\n"
+                    ),
+                )],
+            )
+        };
+        // The programs it starts are part of what the plugin can do: the baseline that started one is not grown by
+        // the same one, and is by another.
+        let with_ffmpeg = capabilities_of(&version(&["ffmpeg"])).unwrap();
+        let same = scan(&version(&["ffmpeg"]), Some(&with_ffmpeg));
+        assert!(
+            same.baseline_compared && same.permissions_added.is_empty(),
+            "{:?}",
+            same.permissions_added
+        );
+        let more = scan(&version(&["ffmpeg", "curl"]), Some(&with_ffmpeg));
+        assert!(!more.permissions_added.is_empty(), "{:?}", more.findings);
+        assert_ne!(more.verdict, Verdict::Clean);
+        // And anything against a baseline that started nothing.
+        assert!(
+            !scan(&version(&["ffmpeg"]), Some(&base))
+                .permissions_added
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_source_file_over_the_size_the_rules_read_is_not_clean() {
+        // The rules read files up to a bound (256 KiB in the pinned crate); a bigger one is reported, not skipped.
+        let big = format!("export const data = '{}';\n", "a".repeat(400 * 1024));
+        let report = scan(
+            &testing::plugin_archive("acme-crm", &[("plugin.mjs", &big)]),
+            None,
+        );
+        assert_ne!(report.verdict, Verdict::Clean, "{:?}", report.findings);
+        assert!(
+            !report.complete
+                || report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.class != Class::Info)
+        );
+    }
 }

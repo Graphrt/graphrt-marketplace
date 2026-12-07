@@ -245,8 +245,16 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
             ));
         }
 
+        let bytes = Arc::new(bytes);
         let (baseline, base_caps, base_files) = self.baseline(message.baseline.as_ref()).await?;
-        let mut report = rules::scan(&bytes, base_caps.as_ref());
+        // The rules take up to their own time bound (90 seconds) and read the code on threads of their own: not on
+        // a thread of the runtime that also has the function's deadline to watch.
+        let mut report = match rules_off_thread(Arc::clone(&bytes), base_caps).await {
+            Ok(report) => report,
+            Err(why) => {
+                return Ok(self.empty_record(message, Some(why), feeds, Layers::default()));
+            }
+        };
         let mut layers = Layers::default();
         let mut diff = None;
 
@@ -480,8 +488,16 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
                 None,
             ));
         };
-        let capabilities = match rules::capabilities_of(&bytes) {
-            Ok(capabilities) => capabilities,
+        let bytes = Arc::new(bytes);
+        let capabilities = match rules_off_thread(Arc::clone(&bytes), None).await {
+            Ok(report) if !report.archive_unreadable() => report.capabilities,
+            Ok(_) => {
+                return Ok((
+                    unavailable("the published tarball cannot be read"),
+                    None,
+                    None,
+                ));
+            }
             Err(why) => return Ok((unavailable(&why), None, None)),
         };
         let mut table = FileTable::new();
@@ -499,6 +515,17 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
         };
         Ok((outcome, Some(capabilities), Some(table)))
     }
+}
+
+/// The crate's scan on a blocking thread. A panic of the rules is a failed scan (a record that says so), not a
+/// dead function.
+async fn rules_off_thread(
+    bytes: Arc<Vec<u8>>,
+    baseline: Option<Value>,
+) -> Result<rules::ScanReport, String> {
+    tokio::task::spawn_blocking(move || rules::scan(&bytes, baseline.as_ref()))
+        .await
+        .map_err(|failure| format!("the plugin rules did not finish: {failure}"))
 }
 
 fn validate(message: &ScanMessage) -> Result<(), ScanError> {

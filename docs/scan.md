@@ -137,6 +137,22 @@ Regression tests named `finding_a_...` to `finding_g_...` and `round2_...`:
 Not done: `scan-feeds/` has no lifecycle (the manifest names objects that may be old, so expiry needs a copy
 step); `apt` packages are not pinned; ClamAV databases are still accepted one by one.
 
+## The rule engine crate (pinned: Graphrt/graphrt d24bb05, PR 302)
+
+`graphrt-plugin-scan` is used only through `src/scan/rules.rs`. Its posture is an allow list: most plugins are `review`
+and `clean` is rare (the sample plugins of the smoke test are the simple ones that stay clean). The service relies on
+classes only, so its new codes (`code.indirect`, `code.shadow`, `code.import_missing`, `deps.unanalysed`,
+`scan.budget`, ...) need nothing here, and its capability model (now with `commands`, the programs the code starts)
+passes through as JSON into the baseline. What the pin changes for the service:
+
+- the crate bounds one scan to 90 seconds itself and reads source files up to 256 KiB (a bigger one is reported, the
+  scan is not complete); its parser runs on threads of its own with a large stack. The pipeline runs it on a blocking
+  thread, so the function's deadline watch is not stuck behind it, and the scanner's timeout is 600 seconds (two scans
+  of 90 s, YARA 120 s, ClamAV 180 s), the queue's visibility 1800 s; memory stays 3008 MB (ClamAV about 1.2 GB, the
+  review's worst plugin 12.7 s and 274 MB). A test of the template holds these relations;
+- `yara-x` is `=1.14.0` with its feature `inventory`: the crate pins `bumpalo =3.19.0` (through oxc) and every
+  `yara-x` after 1.14 needs a `wasmtime` that wants `bumpalo 3.20`. Move it up when the crate's `oxc` does.
+
 ## Failure behaviour
 
 - A message that cannot be scanned (S3 error) is retried (visibility 15 minutes); on the third receive the scanner stores a failed record
@@ -168,7 +184,7 @@ no network, unprivileged user), ClamAV 1.4 with the databases of 2026-12-07 (`ma
 | What | Result |
 |------|--------|
 | `scanner --local` on a two file plugin, all layers, ClamAV databases loaded for the run | 5.2 s |
-| peak memory of the container for two scans (cgroup `memory.peak`), databases installed through the production `prepare` path | 1185 MiB |
+| peak memory of the container for two scans (cgroup `memory.peak`), databases installed through the production `prepare` path, crate d24bb05 | 1191 MiB |
 | `freshclam` of all three databases from nothing | 15 s |
 | OSV npm dump to index (`all.zip` 223 MB, 233,707 records) | 25 s; 228,486 packages, 236,090 advisories; index 28.8 MB, 2.8 MB gzipped |
 

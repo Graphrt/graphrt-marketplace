@@ -262,9 +262,9 @@ Resources:
     Properties:
       QueueName: graphrt-marketplace-scan
       # Three times the scanner timeout: a message is not handed out again while it is being scanned, and one whose
-      # scanner was killed is tried again after 15 minutes (three tries, then the dead letter queue; the sweeper of the
+      # scanner was killed is tried again after 30 minutes (three tries, then the dead letter queue; the sweeper of the
       # reconcile function turns a submission without a scan into a review whatever happens to the message).
-      VisibilityTimeout: 900
+      VisibilityTimeout: 1800
       MessageRetentionPeriod: 345600
       SqsManagedSseEnabled: true
       RedrivePolicy:
@@ -292,7 +292,9 @@ Resources:
         EntryPoint: [/usr/local/bin/scanner]
       Architectures: [x86_64]
       MemorySize: 3008
-      Timeout: 300
+      # The plugin rules may take 90 seconds (their own bound) for the upload and as long for the published version it
+      # is compared with; ClamAV has 180 and YARA 120 more. 600 leaves room for all of them (typical: seconds).
+      Timeout: 600
       EphemeralStorage: { Size: 4096 }
       Role: !Sub arn:aws:iam::${AWS::AccountId}:role/graphrt-marketplace-scanner
       VpcConfig:

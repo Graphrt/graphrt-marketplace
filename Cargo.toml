@@ -33,7 +33,7 @@ futures = "0.3.34"
 hex = "0.4.3"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"], optional = true }
 # The rule engine of the plugin scan (Graphrt/graphrt#302), pinned to the revision of its branch until it merges.
-graphrt-plugin-scan = { git = "https://github.com/Graphrt/graphrt", rev = "3a345de996d8aa8f159cc1e0d1bd4620e178a69b" }
+graphrt-plugin-scan = { git = "https://github.com/Graphrt/graphrt", rev = "d24bb052970a2a5b100c84a0794467301be40294" }
 lambda_http = "1.3.2"
 lambda_runtime = "1.5.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
@@ -46,11 +46,11 @@ tar = { version = "0.4", default-features = false, optional = true }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "process", "fs", "io-util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "json", "env-filter"] }
-yara-x = { version = "1.25.0", default-features = false, features = ["constant-folding", "exact-atoms", "fast-regexp"], optional = true }
+yara-x = { version = "=1.14.0", default-features = false, features = ["constant-folding", "exact-atoms", "fast-regexp", "inventory"], optional = true }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"], optional = true }
 
 [dev-dependencies]
-graphrt-plugin-scan = { git = "https://github.com/Graphrt/graphrt", rev = "3a345de996d8aa8f159cc1e0d1bd4620e178a69b", features = ["testkit"] }
+graphrt-plugin-scan = { git = "https://github.com/Graphrt/graphrt", rev = "d24bb052970a2a5b100c84a0794467301be40294", features = ["testkit"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "test-util"] }
 
 [profile.release]

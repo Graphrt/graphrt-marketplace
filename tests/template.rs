@@ -203,3 +203,31 @@ fn every_function_has_its_log_group_in_the_template_with_a_name_its_role_allows(
         );
     }
 }
+
+#[test]
+fn the_scanner_timeout_covers_the_plugin_rules_budget_and_the_queue_outwaits_it() {
+    let scanner = resource("ScannerFunction");
+    let number = |text: &str, key: &str| -> u64 {
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix(key))
+            .and_then(|rest| rest.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no {key}"))
+    };
+    let timeout = number(scanner, "Timeout:");
+    // graphrt-plugin-scan stops one scan after 90 seconds; the upload and the published version are two scans, and
+    // ClamAV (180) and YARA (120) come on top.
+    assert!(
+        timeout >= 2 * 90 + 120,
+        "the scanner timeout of {timeout} s does not cover two scans of 90 s and YARA"
+    );
+    let memory = number(scanner, "MemorySize:");
+    assert!(
+        memory >= 3008,
+        "ClamAV needs about 1.2 GB, the review's worst plugin 274 MB more"
+    );
+    let visibility = number(resource("ScanQueue"), "VisibilityTimeout:");
+    assert!(
+        visibility >= 3 * timeout,
+        "a message must not come back while it is being scanned"
+    );
+}
