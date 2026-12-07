@@ -5,14 +5,16 @@
 //!   `pending` until Graphrt approves it at that submission's review; nobody else can claim it meanwhile.
 //! - **Name**: the first account to submit a plugin name owns it; official names are refused.
 //! - **Submission**: the API records it and answers with a presigned S3 upload (exact size and sha256) into a
-//!   quarantine that is never served. After the upload, `complete` checks size and sha256 and queues it
-//!   (`pending`). graphrt-plugins' review workflow opens a draft pull request for it (`in_review`); Graphrt
-//!   reviews, merges or closes it (`approved` / `rejected`), and the release workflow re-packs and signs what
-//!   was reviewed (D12: Graphrt signs, publisher keys are never trusted).
+//!   quarantine that is never served. After the upload, `complete` checks size and sha256 and queues it for the
+//!   scanner (`scanning`). The scan rejects it (`rejected`, with the findings) or sends it on (`pending`), see
+//!   [`crate::reconcile`]. graphrt-plugins' review workflow opens a draft pull request for a pending one
+//!   (`in_review`); Graphrt reviews, merges or closes it (`approved` / `rejected`), and the release workflow
+//!   re-packs and signs what was reviewed (D12: Graphrt signs, publisher keys are never trusted).
 //!
 //! Records live under `v1/publish/` of the bucket, the only place the Lambda's role may write:
 //! `publishers/<slug>.json`, `names/<name>.json`, `accounts/<sha256 of the account id>.json`,
-//! `submissions/<id>.json` and the upload `submissions/<id>.tar.gz`.
+//! `submissions/<id>.json` (metadata the scanner's role cannot read) and the upload `uploads/<id>.tar.gz` (the one
+//! thing it can read, together with `scans/`). Before the scan existed the upload was `submissions/<id>.tar.gz`.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,15 +23,63 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::{Body, Response};
+use crate::audit::{AuditEvent, AuditSink};
 use crate::catalog::Snapshot;
+use crate::clock::{now_iso, now_unix, unix_from_iso};
 use crate::identity::{Account, AuthError, Identity};
 use crate::model::{Kind, sha256_hex};
+use crate::queue::ScanQueue;
+use crate::reconcile::{Reconciled, baseline_for, reconcile_submission};
+use crate::scan::decision::{ScanSummary, Thresholds};
+use crate::scan::record::ScanMessage;
 use crate::store::{PublishStore, WriteCondition, WriteError};
 
 /// Largest upload (a plugin tarball with its npm dependencies).
 pub const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
-/// Submissions one account may have waiting (uploading, pending or in review).
+/// Submissions one account may have waiting (uploading, scanning, pending or in review).
 pub const MAX_OPEN_SUBMISSIONS: usize = 10;
+
+/// Limits per account (design 7.1). They are configuration (`RATE_LIMITS`, a JSON object), tuned in shadow mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RateLimits {
+    pub open: usize,
+    pub per_day: usize,
+    pub per_30_days: usize,
+    /// Plugin names an account may claim for the first time per 7 days.
+    pub new_names_per_week: usize,
+    /// Publisher slugs one account may hold.
+    pub publisher_slugs: usize,
+}
+
+impl Default for RateLimits {
+    fn default() -> Self {
+        Self {
+            open: MAX_OPEN_SUBMISSIONS,
+            per_day: 20,
+            per_30_days: 100,
+            new_names_per_week: 3,
+            publisher_slugs: 2,
+        }
+    }
+}
+
+impl RateLimits {
+    /// `RATE_LIMITS` is a JSON object with any of the fields; absent or unreadable gives the defaults.
+    pub fn from_env_text(text: Option<&str>) -> Self {
+        match text.map(serde_json::from_str::<Self>) {
+            Some(Ok(limits)) => limits,
+            Some(Err(failure)) => {
+                tracing::error!(%failure, "RATE_LIMITS is not readable; the defaults apply");
+                Self::default()
+            }
+            None => Self::default(),
+        }
+    }
+}
+/// Asking `complete` again for a submission that is `scanning` queues it again only after this long.
+const REQUEUE_AFTER_SECONDS: u64 = 300;
+const UPLOAD_ABANDONED_SECONDS: u64 = 3600;
 const UPLOAD_EXPIRES: Duration = Duration::from_secs(15 * 60);
 const MAX_BODY_BYTES: usize = 16 * 1024;
 const RESERVED_SLUGS: &[&str] = &[
@@ -53,7 +103,9 @@ const RESERVED_SLUGS: &[&str] = &[
 pub enum Status {
     /// Recorded, the upload is not done yet.
     Uploading,
-    /// Uploaded and checked, waiting for the review workflow.
+    /// Uploaded and checked, on the scan queue.
+    Scanning,
+    /// Scanned (or submitted before the scan existed) and waiting for the review workflow.
     Pending,
     /// A draft pull request is open for it.
     InReview,
@@ -63,7 +115,10 @@ pub enum Status {
 
 impl Status {
     fn is_open(self) -> bool {
-        matches!(self, Status::Uploading | Status::Pending | Status::InReview)
+        matches!(
+            self,
+            Status::Uploading | Status::Scanning | Status::Pending | Status::InReview
+        )
     }
 }
 
@@ -85,6 +140,16 @@ pub struct Submission {
     /// Why it was rejected, or what the reviewer said.
     #[serde(default)]
     pub note: Option<String>,
+    /// Where the archive is, below `v1/`: `publish/uploads/<id>.tar.gz`. Records of before the scan have none and
+    /// their archive is at `publish/submissions/<id>.tar.gz`.
+    #[serde(default)]
+    pub upload_key: Option<String>,
+    /// When it was queued for the scan again (asking `complete` again), apart from `updated_at`.
+    #[serde(default)]
+    pub requeued_at: Option<String>,
+    /// What the scan found and decided (shadow mode), once it ran.
+    #[serde(default)]
+    pub scan: Option<ScanSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,9 +191,14 @@ struct NewSubmission {
 }
 
 /// What a publisher request needs.
-pub struct PublishContext<S, I> {
+pub struct PublishContext<S, I, Q, A> {
     pub store: S,
     pub identity: I,
+    /// The scan queue.
+    pub queue: Q,
+    pub audit: A,
+    pub limits: RateLimits,
+    pub thresholds: Thresholds,
 }
 
 fn error(status: u16, message: impl Into<String>) -> Response {
@@ -145,40 +215,6 @@ fn ok(status: u16, body: Value) -> Response {
         max_age: 0,
         body: Body::Json(body),
     }
-}
-
-fn now_iso() -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0);
-    iso_from_unix(seconds)
-}
-
-/// `YYYY-MM-DDTHH:MM:SSZ` (civil from days, Howard Hinnant).
-fn iso_from_unix(seconds: u64) -> String {
-    let days = i64::try_from(seconds / 86_400).unwrap_or(0);
-    let rest = seconds % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60
-    )
 }
 
 fn is_slug(text: &str) -> bool {
@@ -229,12 +265,19 @@ fn account_key(account: &Account) -> String {
     )
 }
 
-fn submission_key(id: &str) -> String {
+pub fn submission_key(id: &str) -> String {
     format!("publish/submissions/{id}.json")
 }
 
-/// Where the upload of a submission goes (never served: only `v1/blobs/` is).
+/// Where the upload of a submission goes (never served: only `v1/blobs/` is). The scanner's role reads this
+/// prefix and cannot read `publish/submissions/`, where the metadata of submissions lives.
 pub fn upload_key(id: &str) -> String {
+    crate::scan::record::upload_key(id)
+}
+
+/// Where uploads were kept before the scan existed, and where the review workflow of graphrt-plugins still reads
+/// them.
+pub fn legacy_upload_key(id: &str) -> String {
     format!("publish/submissions/{id}.tar.gz")
 }
 
@@ -278,8 +321,8 @@ fn write_failed(failure: WriteError) -> Response {
 }
 
 /// Answers `/v1/publish/...`.
-pub async fn handle<S: PublishStore, I: Identity>(
-    context: &PublishContext<S, I>,
+pub async fn handle<S: PublishStore, I: Identity, Q: ScanQueue, A: AuditSink>(
+    context: &PublishContext<S, I, Q, A>,
     snapshot: Option<&Snapshot>,
     method: &str,
     path: &str,
@@ -306,13 +349,17 @@ pub async fn handle<S: PublishStore, I: Identity>(
     let rest = segments.get(2..).unwrap_or_default();
     let result = match (method, rest) {
         ("GET", ["me"]) => me(context, &account).await,
-        ("GET", ["submissions"]) => list_submissions(context, &account).await,
+        ("GET", ["submissions"]) => list_submissions(context, snapshot, &account).await,
         ("POST", ["submissions"]) => create_submission(context, snapshot, &account, body).await,
-        ("GET", ["submissions", id]) => get_submission(context, &account, id)
-            .await
-            .map(|submission| ok(200, json!(submission))),
+        ("GET", ["submissions", id]) => match get_submission(context, &account, id).await {
+            Ok(submission) => Ok(ok(
+                200,
+                json!(refreshed(context, snapshot, submission).await),
+            )),
+            Err(response) => Err(response),
+        },
         ("POST", ["submissions", id, "complete"]) => {
-            complete_submission(context, &account, id).await
+            complete_submission(context, snapshot, &account, id).await
         }
         (_, ["me"] | ["submissions"] | ["submissions", _] | ["submissions", _, "complete"]) => {
             Err(error(405, "method not allowed"))
@@ -322,8 +369,8 @@ pub async fn handle<S: PublishStore, I: Identity>(
     result.unwrap_or_else(|response| response)
 }
 
-async fn account_index<S: PublishStore, I>(
-    context: &PublishContext<S, I>,
+async fn account_index<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
+    context: &PublishContext<S, I, Q, A>,
     account: &Account,
 ) -> Result<(AccountIndex, Option<String>), Response> {
     Ok(
@@ -340,8 +387,8 @@ async fn account_index<S: PublishStore, I>(
     )
 }
 
-async fn me<S: PublishStore, I>(
-    context: &PublishContext<S, I>,
+async fn me<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
+    context: &PublishContext<S, I, Q, A>,
     account: &Account,
 ) -> Result<Response, Response> {
     let (index, _) = account_index(context, account).await?;
@@ -360,8 +407,38 @@ async fn me<S: PublishStore, I>(
     ))
 }
 
-async fn list_submissions<S: PublishStore, I>(
-    context: &PublishContext<S, I>,
+/// A submission that is still `scanning` is decided now if its scan record is there (or has been missing too long),
+/// so a publisher does not wait for the event that does the same.
+async fn refreshed<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
+    context: &PublishContext<S, I, Q, A>,
+    snapshot: Option<&Snapshot>,
+    submission: Submission,
+) -> Submission {
+    if submission.status != Status::Scanning {
+        return submission;
+    }
+    match reconcile_submission(
+        &context.store,
+        &context.audit,
+        snapshot,
+        &context.thresholds,
+        &submission.id,
+        now_unix(),
+    )
+    .await
+    {
+        Ok(Reconciled::Updated(updated)) => *updated,
+        Ok(_) => submission,
+        Err(failure) => {
+            tracing::warn!(%failure, submission = %submission.id, "reconciling a scanning submission failed");
+            submission
+        }
+    }
+}
+
+async fn list_submissions<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
+    context: &PublishContext<S, I, Q, A>,
+    snapshot: Option<&Snapshot>,
     account: &Account,
 ) -> Result<Response, Response> {
     let (index, _) = account_index(context, account).await?;
@@ -370,14 +447,14 @@ async fn list_submissions<S: PublishStore, I>(
         if let Some((submission, _)) =
             read_json::<S, Submission>(&context.store, &submission_key(id)).await?
         {
-            submissions.push(submission);
+            submissions.push(refreshed(context, snapshot, submission).await);
         }
     }
     Ok(ok(200, json!({ "submissions": submissions })))
 }
 
-async fn get_submission<S: PublishStore, I>(
-    context: &PublishContext<S, I>,
+async fn get_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
+    context: &PublishContext<S, I, Q, A>,
     account: &Account,
     id: &str,
 ) -> Result<Submission, Response> {
@@ -406,8 +483,8 @@ fn is_official(snapshot: Option<&Snapshot>, name: &str) -> bool {
         })
 }
 
-async fn create_submission<S: PublishStore, I>(
-    context: &PublishContext<S, I>,
+async fn create_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
+    context: &PublishContext<S, I, Q, A>,
     snapshot: Option<&Snapshot>,
     account: &Account,
     body: &[u8],
@@ -457,16 +534,33 @@ async fn create_submission<S: PublishStore, I>(
     }
 
     let now = now_iso();
-    claim_publisher(context, account, &request, &now).await?;
-    claim_name(context, account, &request).await?;
-
     let (mut index, index_etag) = account_index(context, account).await?;
-    let mut open = 0;
-    for id in &index.submissions {
-        if let Some((existing, _)) =
-            read_json::<S, Submission>(&context.store, &submission_key(id)).await?
-        {
-            if existing.status.is_open() {
+    let (mut open, mut today, mut month) = (0usize, 0usize, 0usize);
+    let mut names: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    let now_seconds = now_unix();
+    // The account's submissions are read together (16 at a time), not one after the other.
+    let mut reads: Vec<Result<Option<(Submission, String)>, Response>> = Vec::new();
+    let keys: Vec<String> = index
+        .submissions
+        .iter()
+        .map(|id| submission_key(id))
+        .collect();
+    for chunk in keys.chunks(16) {
+        let batch = futures::future::join_all(
+            chunk
+                .iter()
+                .map(|key| read_json::<S, Submission>(&context.store, key)),
+        )
+        .await;
+        reads.extend(batch);
+    }
+    for read in reads {
+        if let Some((existing, _)) = read? {
+            let created = unix_from_iso(&existing.created_at).unwrap_or(0);
+            // An upload that was never completed stops counting after an hour (the presigned URL lasts 15 minutes).
+            let abandoned = existing.status == Status::Uploading
+                && now_seconds.saturating_sub(created) > UPLOAD_ABANDONED_SECONDS;
+            if existing.status.is_open() && !abandoned {
                 open += 1;
             }
             if existing.name == request.name
@@ -481,17 +575,76 @@ async fn create_submission<S: PublishStore, I>(
                     ),
                 ));
             }
+            if now_seconds.saturating_sub(created) < 86_400 {
+                today += 1;
+            }
+            if now_seconds.saturating_sub(created) < 30 * 86_400 {
+                month += 1;
+            }
+            let first = names.entry(existing.name.clone()).or_insert(created);
+            *first = (*first).min(created);
         }
     }
-    if open >= MAX_OPEN_SUBMISSIONS {
-        return Err(error(
-            429,
-            format!("at most {MAX_OPEN_SUBMISSIONS} submissions may wait for review at a time"),
-        ));
+    let limits = context.limits;
+    let new_names = names
+        .iter()
+        .filter(|(_, first)| now_seconds.saturating_sub(**first) < 7 * 86_400)
+        .count()
+        + usize::from(!names.contains_key(&request.name));
+    let refusal = if open >= limits.open {
+        Some((
+            "open",
+            format!(
+                "at most {} submissions may wait for review at a time",
+                limits.open
+            ),
+        ))
+    } else if today >= limits.per_day {
+        Some((
+            "per_day",
+            format!("at most {} submissions per day", limits.per_day),
+        ))
+    } else if month >= limits.per_30_days {
+        Some((
+            "per_30_days",
+            format!("at most {} submissions per 30 days", limits.per_30_days),
+        ))
+    } else if new_names > limits.new_names_per_week && !names.contains_key(&request.name) {
+        Some((
+            "new_names",
+            format!(
+                "at most {} new plugin names per week",
+                limits.new_names_per_week
+            ),
+        ))
+    } else if !index.publishers.contains(&request.publisher)
+        && index.publishers.len() >= limits.publisher_slugs
+    {
+        Some((
+            "publisher_slugs",
+            format!(
+                "an account may hold at most {} publishers",
+                limits.publisher_slugs
+            ),
+        ))
+    } else {
+        None
+    };
+    if let Some((limit, message)) = refusal {
+        let mut event = AuditEvent::new("ratelimit.hit", "api");
+        event.account_id = Some(account.id.clone());
+        event.publisher = Some(request.publisher.clone());
+        event.plugin = Some(request.name.clone());
+        event.detail = json!({ "limit": limit });
+        context.audit.append(event).await;
+        return Err(error(429, message));
     }
+    claim_publisher(context, account, &request, &now).await?;
+    claim_name(context, account, &request).await?;
 
+    let new_id = new_submission_id(account, &request.name);
     let submission = Submission {
-        id: new_submission_id(account, &request.name),
+        id: new_id.clone(),
         account_id: account.id.clone(),
         publisher: request.publisher.clone(),
         name: request.name.clone(),
@@ -503,6 +656,9 @@ async fn create_submission<S: PublishStore, I>(
         updated_at: now,
         review_url: None,
         note: None,
+        upload_key: Some(upload_key(&new_id)),
+        requeued_at: None,
+        scan: None,
     };
     context
         .store
@@ -523,6 +679,15 @@ async fn create_submission<S: PublishStore, I>(
         .put(&account_key(account), to_bytes(&index)?, condition)
         .await
         .map_err(write_failed)?;
+
+    let mut created = AuditEvent::new("submission.created", "api");
+    created.account_id = Some(account.id.clone());
+    created.publisher = Some(submission.publisher.clone());
+    created.plugin = Some(submission.name.clone());
+    created.version = Some(submission.version.clone());
+    created.sha256 = Some(submission.sha256.clone());
+    created.submission = Some(submission.id.clone());
+    context.audit.append(created).await;
 
     let checksum = base64::engine::general_purpose::STANDARD.encode(digest);
     let url = context
@@ -553,8 +718,8 @@ async fn create_submission<S: PublishStore, I>(
     ))
 }
 
-async fn claim_publisher<S: PublishStore, I>(
-    context: &PublishContext<S, I>,
+async fn claim_publisher<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
+    context: &PublishContext<S, I, Q, A>,
     account: &Account,
     request: &NewSubmission,
     now: &str,
@@ -606,8 +771,8 @@ async fn claim_publisher<S: PublishStore, I>(
     }
 }
 
-async fn claim_name<S: PublishStore, I>(
-    context: &PublishContext<S, I>,
+async fn claim_name<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
+    context: &PublishContext<S, I, Q, A>,
     account: &Account,
     request: &NewSubmission,
 ) -> Result<(), Response> {
@@ -647,8 +812,9 @@ async fn claim_name<S: PublishStore, I>(
     }
 }
 
-async fn complete_submission<S: PublishStore, I>(
-    context: &PublishContext<S, I>,
+async fn complete_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
+    context: &PublishContext<S, I, Q, A>,
+    snapshot: Option<&Snapshot>,
     account: &Account,
     id: &str,
 ) -> Result<Response, Response> {
@@ -657,14 +823,73 @@ async fn complete_submission<S: PublishStore, I>(
     else {
         return Err(error(404, format!("no submission `{id}`")));
     };
-    if submission.status != Status::Uploading {
-        return Ok(ok(200, json!(submission)));
+    match submission.status {
+        Status::Uploading => {}
+        // Asked again while the scan has not started: the queue message may have been lost, send it again.
+        Status::Scanning => {
+            // The last time it was queued: the first time is `updated_at`, which the 30 minute rule of the sweep
+            // also uses, and which asking again does not move.
+            let queued_at = [
+                &submission.updated_at,
+                submission
+                    .requeued_at
+                    .as_ref()
+                    .unwrap_or(&submission.updated_at),
+            ]
+            .iter()
+            .filter_map(|text| unix_from_iso(text))
+            .max()
+            .unwrap_or(0);
+            let waited = now_unix().saturating_sub(queued_at);
+            if waited < REQUEUE_AFTER_SECONDS {
+                return Ok(ok(
+                    200,
+                    json!(refreshed(context, snapshot, submission).await),
+                ));
+            }
+            let requeued = Submission {
+                requeued_at: Some(now_iso()),
+                ..submission
+            };
+            context
+                .store
+                .put(
+                    &submission_key(id),
+                    to_bytes(&requeued)?,
+                    WriteCondition::Matches(etag),
+                )
+                .await
+                .map_err(write_failed)?;
+            enqueue(context, snapshot, &requeued).await?;
+            return Ok(ok(200, json!(refreshed(context, snapshot, requeued).await)));
+        }
+        _ => return Ok(ok(200, json!(submission))),
     }
-    let info = context
+    let info = match context
         .store
         .head(&upload_key(id))
         .await
-        .map_err(|failure| error(503, failure.to_string()))?;
+        .map_err(|failure| error(503, failure.to_string()))?
+    {
+        Some(info) => Some(info),
+        // An upload whose presigned URL was issued before the scan existed went to the old place: bring it over.
+        None => {
+            let copied = context
+                .store
+                .copy(&legacy_upload_key(id), &upload_key(id))
+                .await
+                .map_err(|failure| error(503, failure.to_string()))?;
+            if copied {
+                context
+                    .store
+                    .head(&upload_key(id))
+                    .await
+                    .map_err(|failure| error(503, failure.to_string()))?
+            } else {
+                None
+            }
+        }
+    };
     let expected = hex::decode(&submission.sha256)
         .map(|digest| base64::engine::general_purpose::STANDARD.encode(digest))
         .unwrap_or_default();
@@ -682,8 +907,9 @@ async fn complete_submission<S: PublishStore, I>(
         Some(_) => {}
     }
     let queued = Submission {
-        status: Status::Pending,
+        status: Status::Scanning,
         updated_at: now_iso(),
+        upload_key: Some(upload_key(id)),
         ..submission
     };
     context
@@ -695,18 +921,87 @@ async fn complete_submission<S: PublishStore, I>(
         )
         .await
         .map_err(write_failed)?;
+    // First on the sweep list, then on the queue: a submission that is `scanning` is always on the list, because
+    // when the list cannot be written the submission goes back to `uploading` and the publisher is told to ask
+    // again.
+    let listed = crate::reconcile::watch(&context.store, &queued.id, now_unix())
+        .await
+        .map_err(|failure| {
+            tracing::error!(%failure, submission = %queued.id, "could not add the submission to the sweep list");
+            error(503, "the scan list is busy; ask again in a minute")
+        });
+    let queued_for_scan = match listed {
+        Ok(()) => enqueue(context, snapshot, &queued).await,
+        Err(failure) => Err(failure),
+    };
+    if let Err(failure) = queued_for_scan {
+        // Back to `uploading`, so that asking again goes through the whole step instead of waiting for the
+        // requeue interval of a message that was never sent.
+        if let Ok(Some((_, etag))) =
+            read_json::<S, Submission>(&context.store, &submission_key(id)).await
+        {
+            let restored = Submission {
+                status: Status::Uploading,
+                updated_at: now_iso(),
+                ..queued.clone()
+            };
+            let _ = context
+                .store
+                .put(
+                    &submission_key(id),
+                    to_bytes(&restored)?,
+                    WriteCondition::Matches(etag),
+                )
+                .await;
+        }
+        return Err(failure);
+    }
+    let mut event = AuditEvent::new("submission.queued", "api");
+    event.account_id = Some(queued.account_id.clone());
+    event.publisher = Some(queued.publisher.clone());
+    event.plugin = Some(queued.name.clone());
+    event.version = Some(queued.version.clone());
+    event.sha256 = Some(queued.sha256.clone());
+    event.submission = Some(queued.id.clone());
+    context.audit.append(event).await;
     Ok(ok(200, json!(queued)))
+}
+
+/// Puts the submission on the scan queue, with the last published version of the same publisher as the baseline
+/// of "permissions grew" (design D-5).
+async fn enqueue<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
+    context: &PublishContext<S, I, Q, A>,
+    snapshot: Option<&Snapshot>,
+    submission: &Submission,
+) -> Result<(), Response> {
+    let message = ScanMessage {
+        id: submission.id.clone(),
+        sha256: submission.sha256.clone(),
+        baseline: baseline_for(snapshot, &submission.name, &submission.publisher),
+        enqueued_at: now_iso(),
+    };
+    context.queue.enqueue(&message).await.map_err(|failure| {
+        tracing::error!(%failure, submission = %submission.id, "could not queue the scan");
+        error(
+            503,
+            "the scan queue is not reachable; ask again in a minute",
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+    use crate::audit::MemoryAudit;
     use crate::identity::FixedIdentity;
+    use crate::queue::MemoryQueue;
     use crate::store::SharedMemoryStore;
     use sha2::{Digest, Sha256};
 
-    fn context() -> PublishContext<SharedMemoryStore, FixedIdentity> {
+    type TestContext = PublishContext<SharedMemoryStore, FixedIdentity, MemoryQueue, MemoryAudit>;
+
+    fn context() -> TestContext {
         let mut identity = FixedIdentity::default();
         for (token, id) in [("token-a", "acct-a"), ("token-b", "acct-b")] {
             identity.accounts.insert(
@@ -721,11 +1016,15 @@ mod tests {
         PublishContext {
             store: SharedMemoryStore::default(),
             identity,
+            queue: MemoryQueue::default(),
+            audit: MemoryAudit::default(),
+            limits: RateLimits::default(),
+            thresholds: Thresholds::default(),
         }
     }
 
     async fn call(
-        context: &PublishContext<SharedMemoryStore, FixedIdentity>,
+        context: &TestContext,
         method: &str,
         path: &str,
         token: Option<&str>,
@@ -797,7 +1096,22 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200, "{body}");
-        assert_eq!(body["status"], "pending");
+        assert_eq!(body["status"], "scanning");
+        assert_eq!(body["upload_key"], format!("publish/uploads/{id}.tar.gz"));
+        let sent = context.queue.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            (sent[0].id.as_str(), sent[0].sha256.as_str()),
+            (id.as_str(), sha.as_str())
+        );
+        assert!(
+            sent[0].baseline.is_none(),
+            "nothing published by this publisher yet"
+        );
+        assert_eq!(
+            context.audit.kinds(),
+            ["submission.created", "submission.queued"]
+        );
 
         let (_, me) = call(
             &context,
@@ -1015,10 +1329,483 @@ mod tests {
         );
     }
 
+    async fn submit_and_complete(
+        context: &TestContext,
+        name: &str,
+        version: &str,
+    ) -> (String, String) {
+        let (bytes, sha) = tarball();
+        let (status, body) = call(
+            context,
+            "POST",
+            "/v1/publish/submissions",
+            Some("token-a"),
+            new_submission("acme", name, version, &sha, bytes.len()),
+        )
+        .await;
+        assert_eq!(status, 201, "{body}");
+        let id = body["submission"]["id"].as_str().unwrap().to_owned();
+        context.store.insert(&upload_key(&id), bytes);
+        (id, sha)
+    }
+
+    fn complete_path(id: &str) -> String {
+        format!("/v1/publish/submissions/{id}/complete")
+    }
+
+    #[tokio::test]
+    async fn the_archive_goes_where_the_scanner_can_read_and_not_beside_the_metadata() {
+        let context = context();
+        let (id, _) = submit_and_complete(&context, "acme-crm", "1.0.0").await;
+        assert_eq!(upload_key(&id), format!("publish/uploads/{id}.tar.gz"));
+        assert_ne!(upload_key(&id), legacy_upload_key(&id));
+        assert!(!upload_key(&id).starts_with("publish/submissions/"));
+        let (_, body) = call(
+            &context,
+            "GET",
+            &format!("/v1/publish/submissions/{id}"),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(body["upload_key"], upload_key(&id));
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_went_to_the_old_place_is_brought_over() {
+        let context = context();
+        let (bytes, sha) = tarball();
+        let (_, body) = call(
+            &context,
+            "POST",
+            "/v1/publish/submissions",
+            Some("token-a"),
+            new_submission("acme", "acme-crm", "1.0.0", &sha, bytes.len()),
+        )
+        .await;
+        let id = body["submission"]["id"].as_str().unwrap().to_owned();
+        context.store.insert(&legacy_upload_key(&id), bytes.clone());
+        let (status, body) = call(
+            &context,
+            "POST",
+            &complete_path(&id),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "scanning");
+        assert_eq!(context.store.read(&upload_key(&id)).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn a_dead_queue_is_an_error_and_asking_again_queues_it() {
+        let context = context();
+        let (id, _) = submit_and_complete(&context, "acme-crm", "1.0.0").await;
+        context
+            .queue
+            .fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (status, _) = call(
+            &context,
+            "POST",
+            &complete_path(&id),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, 503);
+        let (_, body) = call(
+            &context,
+            "GET",
+            &format!("/v1/publish/submissions/{id}"),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(
+            body["status"], "uploading",
+            "back to the step that queues it"
+        );
+        context
+            .queue
+            .fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let (status, _) = call(
+            &context,
+            "POST",
+            &complete_path(&id),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(context.queue.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn asking_about_a_scanned_submission_shows_the_decision() {
+        let context = context();
+        let (id, sha) = submit_and_complete(&context, "acme-crm", "1.0.0").await;
+        call(
+            &context,
+            "POST",
+            &complete_path(&id),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        let path = format!("/v1/publish/submissions/{id}");
+        let get = || async {
+            call(&context, "GET", &path, Some("token-a"), json!({}))
+                .await
+                .1
+        };
+        assert_eq!(get().await["status"], "scanning", "no scan record yet");
+
+        // What the scanner stores: a record of the bytes and a pointer for the submission.
+        use crate::scan::record::{
+            BaselineOutcome, Layers, SCAN_SCHEMA, ScanPointer, ScanRecord, pointer_key, scan_key,
+        };
+        use crate::scan::rules::{Class, Finding, ScanReport, Verdict};
+        let mut report = ScanReport::empty(&sha);
+        report.complete = true;
+        report.verdict = Verdict::Reject;
+        report.findings = vec![
+            Finding::new(
+                "malware.signature",
+                Class::Block,
+                "ClamAV signature Win.Test.EICAR_HDB-1",
+            )
+            .at("data.txt", None),
+        ];
+        let record = ScanRecord {
+            schema: SCAN_SCHEMA.to_owned(),
+            sha256: sha.clone(),
+            submission: id.clone(),
+            scanned_at: now_iso(),
+            scanner: "test".to_owned(),
+            feeds: Vec::new(),
+            layers: Layers {
+                clamav: true,
+                yara: true,
+                osv: true,
+            },
+            failure: None,
+            baseline: BaselineOutcome::None,
+            diff: None,
+            report,
+        };
+        context
+            .store
+            .insert(&scan_key(&sha), serde_json::to_vec(&record).unwrap());
+        let pointer = ScanPointer {
+            submission: id.clone(),
+            sha256: sha.clone(),
+            record_key: scan_key(&sha),
+            scanned_at: now_iso(),
+        };
+        context
+            .store
+            .insert(&pointer_key(&id), serde_json::to_vec(&pointer).unwrap());
+
+        let body = get().await;
+        assert_eq!(body["status"], "rejected");
+        assert_eq!(
+            body["note"],
+            "Rejected by the automatic scan: malware.signature (data.txt)"
+        );
+        assert_eq!(body["scan"]["decision"]["outcome"], "rejected");
+        assert_eq!(body["scan"]["findings"][0]["code"], "malware.signature");
+        assert!(
+            context
+                .audit
+                .kinds()
+                .contains(&"decision.rejected".to_owned())
+        );
+        // A rejected version may be submitted again (the same rule as before the scan).
+        let (status, _) = call(
+            &context,
+            "POST",
+            "/v1/publish/submissions",
+            Some("token-a"),
+            new_submission("acme", "acme-crm", "1.0.0", &sha, 20),
+        )
+        .await;
+        assert_eq!(status, 201);
+    }
+
+    #[tokio::test]
+    async fn limits_per_day_name_and_publisher_are_enforced_and_audited() {
+        let mut context = context();
+        context.limits = RateLimits {
+            per_day: 3,
+            new_names_per_week: 2,
+            publisher_slugs: 2,
+            ..RateLimits::default()
+        };
+        let (_, sha) = tarball();
+        let submit = |publisher: &'static str, name: &'static str, version: &'static str| {
+            let body = new_submission(publisher, name, version, &sha, 20);
+            (publisher, body)
+        };
+        let post = |body: Value| async {
+            call(
+                &context,
+                "POST",
+                "/v1/publish/submissions",
+                Some("token-a"),
+                body,
+            )
+            .await
+        };
+        assert_eq!(post(submit("acme", "one", "1.0.0").1).await.0, 201);
+        assert_eq!(post(submit("acme", "one", "1.0.1").1).await.0, 201);
+        let (status, body) = post(submit("acme", "two", "1.0.0").1).await;
+        assert_eq!(status, 201, "{body}");
+        let (status, body) = post(submit("acme", "one", "1.0.2").1).await;
+        assert_eq!(status, 429, "the fourth in a day: {body}");
+        assert!(context.audit.kinds().contains(&"ratelimit.hit".to_owned()));
+
+        let mut context = self::context();
+        context.limits = RateLimits {
+            new_names_per_week: 2,
+            publisher_slugs: 2,
+            ..RateLimits::default()
+        };
+        for (publisher, name, version, expected) in [
+            ("acme", "a", "1.0.0", 201),
+            ("acme", "b", "1.0.0", 201),
+            ("acme", "c", "1.0.0", 429),
+            ("acme-two", "a", "2.0.0", 201),
+            ("acme-three", "a", "3.0.0", 429),
+        ] {
+            let body = new_submission(publisher, name, version, &sha, 20);
+            let status = call(
+                &context,
+                "POST",
+                "/v1/publish/submissions",
+                Some("token-a"),
+                body,
+            )
+            .await
+            .0;
+            assert_eq!(status, expected, "{publisher} {name}");
+        }
+    }
+
     #[test]
-    fn times_are_utc() {
-        assert_eq!(iso_from_unix(0), "1970-01-01T00:00:00Z");
-        assert_eq!(iso_from_unix(1_796_169_600), "2026-12-02T00:00:00Z");
-        assert_eq!(iso_from_unix(951_868_801), "2000-03-01T00:00:01Z");
+    fn limits_come_from_configuration() {
+        assert_eq!(RateLimits::from_env_text(None), RateLimits::default());
+        assert_eq!(
+            RateLimits::from_env_text(Some("{\"per_day\": 5}")).per_day,
+            5
+        );
+        assert_eq!(
+            RateLimits::from_env_text(Some("{\"per_day\": 5}")).per_30_days,
+            100
+        );
+        assert_eq!(
+            RateLimits::from_env_text(Some("nonsense")),
+            RateLimits::default()
+        );
+    }
+
+    // ---- Regression tests of the independent review of PR 7 (review-pr7-security.md) ----
+
+    fn backdate(context: &TestContext, id: &str, seconds: u64) {
+        let key = submission_key(id);
+        let mut record: Submission =
+            serde_json::from_slice(&context.store.read(&key).unwrap()).unwrap();
+        let then = crate::clock::iso_from_unix(now_unix() - seconds);
+        record.created_at = then.clone();
+        record.updated_at = then;
+        context
+            .store
+            .insert(&key, serde_json::to_vec(&record).unwrap());
+    }
+
+    #[tokio::test]
+    async fn finding_8_asking_again_queues_a_scanning_submission_only_now_and_then() {
+        let context = context();
+        let (id, _) = submit_and_complete(&context, "acme-crm", "1.0.0").await;
+        let ask = || async {
+            call(
+                &context,
+                "POST",
+                &complete_path(&id),
+                Some("token-a"),
+                json!({}),
+            )
+            .await
+        };
+        assert_eq!(ask().await.0, 200);
+        assert_eq!(context.queue.sent().len(), 1);
+        for _ in 0..20 {
+            assert_eq!(ask().await.0, 200);
+        }
+        assert_eq!(
+            context.queue.sent().len(),
+            1,
+            "twenty more asks queue nothing"
+        );
+        backdate(&context, &id, REQUEUE_AFTER_SECONDS + 5);
+        assert_eq!(ask().await.0, 200);
+        assert_eq!(
+            context.queue.sent().len(),
+            2,
+            "a message that may have been lost is sent again"
+        );
+        assert_eq!(ask().await.0, 200);
+        assert_eq!(context.queue.sent().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn finding_2_a_queued_submission_is_on_the_sweep_list() {
+        let context = context();
+        let (id, _) = submit_and_complete(&context, "acme-crm", "1.0.0").await;
+        call(
+            &context,
+            "POST",
+            &complete_path(&id),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        let index: crate::reconcile::SweepIndex =
+            serde_json::from_slice(&context.store.read(crate::reconcile::SWEEP_KEY).unwrap())
+                .unwrap();
+        assert_eq!(
+            index
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            [id.as_str()]
+        );
+    }
+
+    #[tokio::test]
+    async fn finding_12_an_upload_nobody_completed_stops_counting_as_open() {
+        let mut context = context();
+        context.limits = RateLimits {
+            open: 2,
+            ..RateLimits::default()
+        };
+        let (_, sha) = tarball();
+        let post = |version: &'static str| {
+            let body = new_submission("acme", "acme-crm", version, &sha, 20);
+            let context = &context;
+            async move {
+                call(
+                    context,
+                    "POST",
+                    "/v1/publish/submissions",
+                    Some("token-a"),
+                    body,
+                )
+                .await
+            }
+        };
+        let (_, one) = post("1.0.0").await;
+        let (_, two) = post("1.0.1").await;
+        assert_eq!(post("1.0.2").await.0, 429, "two uploads are open");
+        for body in [&one, &two] {
+            backdate(
+                &context,
+                body["submission"]["id"].as_str().unwrap(),
+                UPLOAD_ABANDONED_SECONDS + 60,
+            );
+        }
+        assert_eq!(
+            post("1.0.2").await.0,
+            201,
+            "abandoned uploads are not open any more"
+        );
+    }
+
+    #[tokio::test]
+    async fn round2_a_sweep_list_that_cannot_be_written_means_the_submission_is_not_queued() {
+        let context = context();
+        // The list is there but is not a list this code can read: watching fails.
+        context
+            .store
+            .insert(crate::reconcile::SWEEP_KEY, b"not json".to_vec());
+        let (id, _) = submit_and_complete(&context, "acme-crm", "1.0.0").await;
+        let (status, _) = call(
+            &context,
+            "POST",
+            &complete_path(&id),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, 503);
+        assert!(
+            context.queue.sent().is_empty(),
+            "nothing is queued for a submission nobody would sweep"
+        );
+        let (_, body) = call(
+            &context,
+            "GET",
+            &format!("/v1/publish/submissions/{id}"),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(
+            body["status"], "uploading",
+            "so asking again goes through the whole step"
+        );
+        // Once the list works the same ask succeeds.
+        context.store.insert(
+            crate::reconcile::SWEEP_KEY,
+            serde_json::to_vec(&crate::reconcile::SweepIndex::default()).unwrap(),
+        );
+        let (status, body) = call(
+            &context,
+            "POST",
+            &complete_path(&id),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        assert_eq!((status, body["status"].as_str()), (200, Some("scanning")));
+        assert_eq!(context.queue.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn round2_asking_again_does_not_move_the_time_the_sweep_counts_from() {
+        let context = context();
+        let (id, _) = submit_and_complete(&context, "acme-crm", "1.0.0").await;
+        call(
+            &context,
+            "POST",
+            &complete_path(&id),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        let key = submission_key(&id);
+        let read =
+            || serde_json::from_slice::<Submission>(&context.store.read(&key).unwrap()).unwrap();
+        let queued = read().updated_at;
+        backdate(&context, &id, REQUEUE_AFTER_SECONDS + 5);
+        let old = read().updated_at;
+        call(
+            &context,
+            "POST",
+            &complete_path(&id),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        let after = read();
+        assert_eq!(
+            after.updated_at, old,
+            "the 30 minute rule of the sweep counts from the first queueing"
+        );
+        assert!(after.requeued_at.is_some());
+        let _ = queued;
     }
 }

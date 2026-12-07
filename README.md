@@ -61,3 +61,8 @@ Cloudflare) and a CNAME `plugins.graphrt.com` -> the CloudFront domain (DNS only
 ## License
 
 Apache-2.0
+
+## Plugin scan
+
+Submissions are scanned before a human sees them (ClamAV, YARA, offline advisories and the rules of
+`graphrt-plugin-scan`); see [docs/scan.md](docs/scan.md). Shadow mode: only a `block` finding changes the outcome.

@@ -26,8 +26,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --all-features --locked
 
   lambda:
     name: Lambda build (arm64) and template
@@ -52,10 +52,44 @@ jobs:
           AWS_DEFAULT_REGION: ap-southeast-1
         run: sam validate --lint --template-file template.yaml
 
+  # The scanner image with the real ClamAV: freshclam downloads the databases, then the same pipeline the Lambda runs
+  # scans a clean plugin and one holding the EICAR test file. The step summary has the time and the peak memory.
+  scanner-image:
+    name: Scanner image (ClamAV smoke test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the scanner and feeds binaries
+        run: |
+          cargo build --release --locked --features engine --bin scanner --bin feeds
+          mkdir -p container/bin
+          install -m 0755 target/release/scanner target/release/feeds container/bin/
+      - name: Build the image
+        run: docker build --platform linux/amd64 --provenance=false -t graphrt-marketplace-scanner:ci container
+      - name: Samples
+        run: python3 container/make-samples.py "$RUNNER_TEMP/smoke"
+      - name: ClamAV databases (freshclam)
+        run: |
+          # As Lambda runs it: not root, only the mounted directory and /tmp writable.
+          mkdir -p "$RUNNER_TEMP/clamav" && chmod 777 "$RUNNER_TEMP/clamav"
+          docker run --rm --user 1001:1001 --entrypoint /smoke.sh -v "$PWD/container/smoke.sh:/smoke.sh:ro" \
+            -v "$RUNNER_TEMP/clamav:/clamav" graphrt-marketplace-scanner:ci freshclam
+      - name: Scan the samples with the image
+        run: |
+          set -o pipefail
+          docker run --rm --user 1001:1001 --read-only --tmpfs /tmp:rw,size=4g --entrypoint /smoke.sh -v "$PWD/container/smoke.sh:/smoke.sh:ro" \
+            -v "$RUNNER_TEMP/clamav:/clamav:ro" -v "$RUNNER_TEMP/smoke:/smoke:ro" \
+            graphrt-marketplace-scanner:ci scan | tee "$RUNNER_TEMP/scan.txt"
+          { echo '### Scanner image smoke test'; echo; echo '```'; cat "$RUNNER_TEMP/scan.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [rust, lambda]
+    needs: [rust, lambda, scanner-image]
     runs-on: ubuntu-latest
     steps:
       - name: Every needed job passed

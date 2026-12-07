@@ -1,0 +1,370 @@
+//! The one module that touches `graphrt-plugin-scan` (Graphrt/graphrt#302), the rule engine for what the archive
+//! alone shows. Everything else works with the types defined here, so a change of that crate (its API, the codes
+//! or number of its findings) stays in this file and the stored records keep their layout.
+//!
+//! Outside this module only the classes are relied upon: `block` rejects, `review` goes to a human, `info` is
+//! noted; and the verdicts `reject`, `review` and `clean`. A few codes of the crate are named here and nowhere else.
+
+use std::collections::BTreeSet;
+
+use graphrt_plugin_scan as engine;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// What a finding does to the outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Class {
+    Info,
+    Review,
+    Block,
+}
+
+/// One thing a rule found. `code` is stable and documented for publishers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    pub code: String,
+    pub class: Class,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    pub message: String,
+}
+
+impl Finding {
+    pub fn new(code: &str, class: Class, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_owned(),
+            class,
+            file: None,
+            line: None,
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn at(mut self, file: &str, line: Option<u32>) -> Self {
+        self.file = Some(file.to_owned());
+        self.line = line;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Reject,
+    Review,
+    Clean,
+}
+
+/// One capability the new version has and the baseline did not.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Added {
+    pub group: String,
+    pub item: String,
+}
+
+/// The result of the rules over one archive, in this service's own shape.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScanReport {
+    pub ruleset: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub plugin: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    pub verdict: Verdict,
+    /// Everything was read and understood. A scan that is not complete is never `clean`.
+    pub complete: bool,
+    pub findings: Vec<Finding>,
+    /// What the plugin can do (the crate's capability model as JSON; handed back to it as a baseline).
+    #[serde(default)]
+    pub capabilities: Value,
+    pub baseline_compared: bool,
+    #[serde(default)]
+    pub permissions_added: Vec<Added>,
+    #[serde(default)]
+    pub stats: Value,
+}
+
+impl ScanReport {
+    pub fn of_class(&self, class: Class) -> impl Iterator<Item = &Finding> {
+        self.findings
+            .iter()
+            .filter(move |finding| finding.class == class)
+    }
+
+    /// The archive could not be read as a plugin tarball (so no layer should unpack it).
+    pub fn archive_unreadable(&self) -> bool {
+        self.findings
+            .iter()
+            .any(|finding| finding.class == Class::Block && finding.code.starts_with("archive."))
+    }
+
+    /// A report for bytes nobody could scan.
+    pub fn empty(sha256: &str) -> Self {
+        Self {
+            ruleset: engine::RULESET.to_owned(),
+            sha256: sha256.to_owned(),
+            plugin: None,
+            version: None,
+            verdict: Verdict::Review,
+            complete: false,
+            findings: Vec::new(),
+            capabilities: Value::Null,
+            baseline_compared: false,
+            permissions_added: Vec::new(),
+            stats: Value::Null,
+        }
+    }
+
+    /// The observed capabilities, for the summary the publisher sees.
+    pub fn observed(&self) -> BTreeSet<String> {
+        string_set(self.capabilities.get("observed"))
+    }
+
+    pub fn domains(&self) -> BTreeSet<String> {
+        string_set(self.capabilities.get("domains"))
+    }
+
+    /// The declared `permissions` of the manifest.
+    pub fn declared(&self) -> Value {
+        self.capabilities
+            .get("manifest")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+}
+
+fn string_set(value: Option<&Value>) -> BTreeSet<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn convert_class(class: engine::Class) -> Class {
+    match class {
+        engine::Class::Info => Class::Info,
+        engine::Class::Review => Class::Review,
+        engine::Class::Block => Class::Block,
+    }
+}
+
+fn convert(report: engine::Report) -> ScanReport {
+    ScanReport {
+        ruleset: report.ruleset,
+        sha256: report.sha256,
+        plugin: report.plugin,
+        version: report.version,
+        verdict: match report.verdict {
+            engine::Verdict::Reject => Verdict::Reject,
+            engine::Verdict::Review => Verdict::Review,
+            engine::Verdict::Clean => Verdict::Clean,
+        },
+        complete: report.complete,
+        findings: report
+            .findings
+            .into_iter()
+            .map(|finding| Finding {
+                code: finding.code,
+                class: convert_class(finding.class),
+                file: finding.file,
+                line: finding.line,
+                message: finding.message,
+            })
+            .collect(),
+        capabilities: serde_json::to_value(&report.capabilities).unwrap_or(Value::Null),
+        baseline_compared: report.baseline_compared,
+        permissions_added: report
+            .permissions_added
+            .into_iter()
+            .map(|added| Added {
+                group: added.group,
+                item: added.item,
+            })
+            .collect(),
+        stats: serde_json::to_value(&report.stats).unwrap_or(Value::Null),
+    }
+}
+
+/// The rules over a submitted tarball (the `publish` profile), compared with the capabilities of the last
+/// published version when there is one. Never panics and never fails: an archive that cannot be read is a report
+/// with a `block` finding.
+pub fn scan(archive: &[u8], baseline: Option<&Value>) -> ScanReport {
+    let baseline = baseline
+        .and_then(|value| serde_json::from_value::<engine::Capabilities>(value.clone()).ok());
+    let options = engine::Options {
+        profile: engine::Profile::Publish,
+        baseline,
+        ..engine::Options::default()
+    };
+    convert(engine::scan(archive, &options))
+}
+
+/// The capabilities of a published tarball, to use as the baseline of a new version. `Err` when it cannot be
+/// read as a plugin tarball.
+pub fn capabilities_of(archive: &[u8]) -> Result<Value, String> {
+    let report = scan(archive, None);
+    if report.archive_unreadable() {
+        return Err("the published tarball cannot be read".to_owned());
+    }
+    Ok(report.capabilities)
+}
+
+/// The version of the rule set, written in every record.
+pub fn ruleset() -> &'static str {
+    engine::RULESET
+}
+
+/// Archives for tests, built in memory by the crate's test kit.
+#[cfg(test)]
+pub mod testing {
+    pub use graphrt_plugin_scan::testkit::{Content, Entry, Kind, tar_gz};
+
+    /// A plugin tarball: the base manifest of the crate, its entrypoint `plugin.mjs` unless `files` has one, and
+    /// `files`.
+    pub fn plugin_archive(name: &str, files: &[(&str, &str)]) -> Vec<u8> {
+        plugin_with_manifest(
+            name,
+            graphrt_plugin_scan::testkit::base_manifest(name),
+            files,
+        )
+    }
+
+    pub fn plugin_with_manifest(
+        name: &str,
+        manifest: serde_json::Value,
+        files: &[(&str, &str)],
+    ) -> Vec<u8> {
+        let text = format!("{manifest}\n");
+        let mut all: Vec<(&str, &str)> = vec![("graphrt-plugin.json", &text)];
+        if !files.iter().any(|(path, _)| *path == "plugin.mjs") {
+            all.push((
+                "plugin.mjs",
+                graphrt_plugin_scan::testkit::BASE_PLUGIN_SOURCE,
+            ));
+        }
+        all.extend_from_slice(files);
+        graphrt_plugin_scan::testkit::plugin_archive(name, &all)
+    }
+
+    pub fn manifest(name: &str) -> serde_json::Value {
+        graphrt_plugin_scan::testkit::base_manifest(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+
+    #[test]
+    fn garbage_is_a_rejection_not_a_failure() {
+        let report = scan(b"not an archive", None);
+        assert_eq!(report.verdict, Verdict::Reject);
+        assert!(report.archive_unreadable());
+        assert!(!report.complete);
+    }
+
+    #[test]
+    fn a_plain_plugin_is_clean_and_its_capabilities_are_a_baseline() {
+        let archive = testing::plugin_archive("acme-crm", &[("index.mjs", "export default 1;\n")]);
+        let report = scan(&archive, None);
+        assert_eq!(report.verdict, Verdict::Clean, "{:?}", report.findings);
+        assert_eq!(report.plugin.as_deref(), Some("acme-crm"));
+        let base = capabilities_of(&archive).unwrap();
+        let again = scan(&archive, Some(&base));
+        assert!(again.baseline_compared);
+        assert!(again.permissions_added.is_empty());
+        assert!(capabilities_of(b"junk").is_err());
+    }
+
+    #[test]
+    fn a_new_capability_against_the_baseline_is_added() {
+        let base = capabilities_of(&testing::plugin_archive(
+            "acme-crm",
+            &[("index.mjs", "export default 1;\n")],
+        ))
+        .unwrap();
+        let spawning = testing::plugin_archive(
+            "acme-crm",
+            &[(
+                "plugin.mjs",
+                "import { spawn } from 'node:child_process';\nexport default () => spawn('ffmpeg', ['-version']);\n",
+            )],
+        );
+        let report = scan(&spawning, Some(&base));
+        assert!(report.baseline_compared);
+        assert!(
+            !report.permissions_added.is_empty(),
+            "{:?}",
+            report.findings
+        );
+        assert_ne!(report.verdict, Verdict::Clean);
+    }
+
+    #[test]
+    fn a_new_program_the_code_starts_is_growth_against_the_baseline() {
+        let plain = testing::plugin_archive("acme-crm", &[]);
+        let base = capabilities_of(&plain).unwrap();
+        let version = |programs: &[&str]| {
+            let calls: String = programs
+                .iter()
+                .map(|program| format!("spawn('{program}', ['-version']);\n"))
+                .collect();
+            testing::plugin_archive(
+                "acme-crm",
+                &[(
+                    "plugin.mjs",
+                    &format!(
+                        "import {{ spawn }} from 'node:child_process';\nexport function run() {{\n{calls}}}\n"
+                    ),
+                )],
+            )
+        };
+        // The programs it starts are part of what the plugin can do: the baseline that started one is not grown by
+        // the same one, and is by another.
+        let with_ffmpeg = capabilities_of(&version(&["ffmpeg"])).unwrap();
+        let same = scan(&version(&["ffmpeg"]), Some(&with_ffmpeg));
+        assert!(
+            same.baseline_compared && same.permissions_added.is_empty(),
+            "{:?}",
+            same.permissions_added
+        );
+        let more = scan(&version(&["ffmpeg", "curl"]), Some(&with_ffmpeg));
+        assert!(!more.permissions_added.is_empty(), "{:?}", more.findings);
+        assert_ne!(more.verdict, Verdict::Clean);
+        // And anything against a baseline that started nothing.
+        assert!(
+            !scan(&version(&["ffmpeg"]), Some(&base))
+                .permissions_added
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_source_file_over_the_size_the_rules_read_is_not_clean() {
+        // The rules read files up to a bound (256 KiB in the pinned crate); a bigger one is reported, not skipped.
+        let big = format!("export const data = '{}';\n", "a".repeat(400 * 1024));
+        let report = scan(
+            &testing::plugin_archive("acme-crm", &[("plugin.mjs", &big)]),
+            None,
+        );
+        assert_ne!(report.verdict, Verdict::Clean, "{:?}", report.findings);
+        assert!(
+            !report.complete
+                || report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.class != Class::Info)
+        );
+    }
+}

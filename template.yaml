@@ -15,6 +15,23 @@ Parameters:
     Type: String
     Default: '-'
     Description: ISSUED ACM certificate in us-east-1 for DomainName; '-' serves only the CloudFront domain.
+  ScannerImageUri:
+    Type: String
+    Default: 389831884942.dkr.ecr.ap-southeast-1.amazonaws.com/graphrt-marketplace-scanner:0.0.0
+    Description: >-
+      The scanner and feeds container image in ECR (graphrt-marketplace-scanner, immutable tags). deploy.yml builds
+      and pushes it first and passes the tag of the version being deployed.
+  ReconcileRoleName:
+    Type: String
+    Default: graphrt-marketplace-reconcile
+    Description: >-
+      Role of the reconcile function and the sweep (github-deploy-roles): reads the catalog, scans, publishers,
+      uploads and submissions, writes submissions and appends to the audit bucket. It has no Bedrock, no queue and
+      cannot write scan records.
+  RateLimits:
+    Type: String
+    Default: '{}'
+    Description: JSON of per account publish limits (see RateLimits in src/publish.rs); {} keeps the defaults.
 
 Conditions:
   HasDomain: !And
@@ -48,6 +65,51 @@ Resources:
           - Id: expire-old-versions
             Status: Enabled
             NoncurrentVersionExpiration: { NoncurrentDays: 90 }
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 2 }
+
+  # Audit log: one object per event, written by the API and reconcile functions with a conditional PutObject that
+  # cannot replace anything, kept under Object Lock (governance, one year). No role in this stack may read it back,
+  # overwrite it or bypass the lock (github-deploy-roles denies those).
+  AuditBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub graphrt-marketplace-${AWS::AccountId}-audit
+      ObjectLockEnabled: true
+      ObjectLockConfiguration:
+        ObjectLockEnabled: Enabled
+        Rule:
+          DefaultRetention: { Mode: GOVERNANCE, Days: 365 }
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+
+  AuditBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AuditBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: HttpsOnly
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource: [!GetAtt AuditBucket.Arn, !Sub '${AuditBucket.Arn}/*']
+            Condition:
+              Bool: { aws:SecureTransport: 'false' }
 
   DataBucketPolicy:
     Type: AWS::S3::BucketPolicy
@@ -56,6 +118,23 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
+          # Scan records are written once and only by the scanner. The identity policies of the other roles carry an
+          # explicit Deny too, but they bind only those roles; this binds every principal (github-deploy-roles README).
+          - Sid: ScanRecordsOnlyScanner
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub ${DataBucket.Arn}/v1/publish/scans/*
+            Condition:
+              ArnNotEquals:
+                aws:PrincipalArn: !Sub arn:aws:iam::${AWS::AccountId}:role/graphrt-marketplace-scanner
+          - Sid: ScanRecordsWriteOnce
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub ${DataBucket.Arn}/v1/publish/scans/*
+            Condition:
+              'Null': { 's3:if-none-match': 'true' }
           - Sid: CloudFrontReadsBlobs
             Effect: Allow
             Principal: { Service: cloudfront.amazonaws.com }
@@ -123,6 +202,10 @@ Resources:
           MARKETPLACE_PREFIX: v1/
           MARKETPLACE_REFRESH_SECONDS: '30'
           COLLAB_URL: https://collab.graphrt.com
+          # Submissions are queued for the scanner and every decision is appended to the audit bucket.
+          SCAN_QUEUE_URL: !Ref ScanQueue
+          AUDIT_BUCKET: !Ref AuditBucket
+          RATE_LIMITS: !Ref RateLimits
           # Cohere Embed Multilingual v3 for POST /v1/search; the role may invoke only that model.
           BEDROCK_REGION: ap-southeast-1
           RUST_LOG: info
@@ -160,6 +243,297 @@ Resources:
         POST /v1/search:
           ThrottlingBurstLimit: 20
           ThrottlingRateLimit: 5
+
+  # ---- Plugin scan (docs/plans/marketplace-publish-security.md in Graphrt/graphrt-plugins, M5) ----
+  # complete -> SQS -> scanner (container, VPC without internet) -> publish/scans/<sha256>.json and a pointer ->
+  # S3 event -> reconcile (API role) -> the submission is rejected or pending. feeds (internet, sees no upload)
+  # refreshes the ClamAV and advisory databases the scanner reads. The roles, the ECR repository and the VPC are in
+  # the github-deploy-roles stack (Graphrt/graphrt-landing-page deploy/aws/ci); this stack creates none of them.
+
+  ScanDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: graphrt-marketplace-scan-dlq
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  ScanQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: graphrt-marketplace-scan
+      # Three times the scanner timeout: a message is not handed out again while it is being scanned, and one whose
+      # scanner was killed is tried again after 30 minutes (three tries, then the dead letter queue; the sweeper of the
+      # reconcile function turns a submission without a scan into a review whatever happens to the message).
+      VisibilityTimeout: 1800
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ScanDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  ScannerLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/graphrt-marketplace-scanner
+      RetentionInDays: 14
+
+  # Opens untrusted archives and runs nothing from them. No route out of its VPC, no secrets; its role reads one
+  # upload, the feeds and published tarballs, and writes scan records only.
+  ScannerFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: ScannerLogGroup
+    Properties:
+      FunctionName: graphrt-marketplace-scanner
+      Description: Scans submitted plugin tarballs (ClamAV, YARA, advisories, the plugin rules); never runs plugin code
+      PackageType: Image
+      ImageUri: !Ref ScannerImageUri
+      ImageConfig:
+        EntryPoint: [/usr/local/bin/scanner]
+      Architectures: [x86_64]
+      MemorySize: 3008
+      # The plugin rules may take 90 seconds (their own bound) for the upload and as long for the published version it
+      # is compared with; ClamAV has 180 and YARA 120 more. 600 leaves room for all of them (typical: seconds).
+      Timeout: 600
+      EphemeralStorage: { Size: 4096 }
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/graphrt-marketplace-scanner
+      VpcConfig:
+        SubnetIds: !Split [',', !ImportValue graphrt-marketplace-scanner-subnet-ids]
+        SecurityGroupIds: [!ImportValue graphrt-marketplace-scanner-security-group-id]
+      Environment:
+        Variables:
+          MARKETPLACE_BUCKET: !Ref DataBucket
+          MARKETPLACE_PREFIX: v1/
+          RUST_LOG: info
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ScanQueue.Arn
+            BatchSize: 1
+            # Two scans at a time: bounds cost and memory pressure; a flood waits in the queue.
+            ScalingConfig:
+              MaximumConcurrency: 2
+
+  FeedsLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/graphrt-marketplace-feeds
+      RetentionInDays: 14
+
+  # The only function with internet access. Its role writes scan-feeds/ and cannot read uploads or scan records.
+  FeedsFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: FeedsLogGroup
+    Properties:
+      FunctionName: graphrt-marketplace-feeds
+      Description: Refreshes the ClamAV databases and the npm advisory index the scanner reads
+      PackageType: Image
+      ImageUri: !Ref ScannerImageUri
+      ImageConfig:
+        EntryPoint: [/usr/local/bin/feeds]
+      Architectures: [x86_64]
+      MemorySize: 2048
+      Timeout: 900
+      EphemeralStorage: { Size: 4096 }
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/graphrt-marketplace-feeds
+      Environment:
+        Variables:
+          MARKETPLACE_BUCKET: !Ref DataBucket
+          MARKETPLACE_PREFIX: v1/
+          RUST_LOG: info
+      Events:
+        Refresh:
+          Type: Schedule
+          Properties:
+            Name: graphrt-marketplace-feeds
+            Description: Refresh the scan feeds; the scanner treats a feed older than 48 hours as stale
+            Schedule: rate(12 hours)
+
+  ReconcileLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/graphrt-marketplace-reconcile
+      RetentionInDays: 14
+
+  # The scanner's role cannot write submissions, so when it stores a scan pointer S3 calls this function, which
+  # runs as the API role and moves the submission to rejected or pending. The bucket is named, not referenced:
+  # the bucket's notification points at this function.
+  ReconcileFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: ReconcileLogGroup
+    Properties:
+      FunctionName: graphrt-marketplace-reconcile
+      Description: Turns a finished scan into the state of its submission
+      CodeUri: target/lambda/reconcile/bootstrap.zip
+      Handler: bootstrap
+      Runtime: provided.al2023
+      Architectures: [arm64]
+      MemorySize: 512
+      Timeout: 120
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${ReconcileRoleName}
+      EventInvokeConfig:
+        MaximumRetryAttempts: 2
+        MaximumEventAgeInSeconds: 21600
+      Environment:
+        Variables:
+          MARKETPLACE_BUCKET: !Sub graphrt-marketplace-${AWS::AccountId}
+          MARKETPLACE_PREFIX: v1/
+          AUDIT_BUCKET: !Ref AuditBucket
+          RUST_LOG: info
+      Events:
+        # Every 10 minutes: decides what no event will (a scanner that died, a message in the dead letter queue, a
+        # result that came late) and watches provisional decisions for a late record.
+        Sweep:
+          Type: Schedule
+          Properties:
+            Name: graphrt-marketplace-sweep
+            Description: Reconcile the submissions that still wait for a scan
+            Schedule: rate(10 minutes)
+        ScanStored:
+          Type: S3
+          Properties:
+            Bucket: !Ref DataBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - { Name: prefix, Value: v1/publish/scans/by-submission/ }
+                  - { Name: suffix, Value: .json }
+
+  # Alarms notify the SNS topic of the github-deploy-roles stack (export graphrt-marketplace-alarm-topic-arn). Missing
+  # data is a failure for the ones that must always have data.
+  ScanDeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: graphrt-marketplace-scan-dead-letters
+      AlarmDescription: A submission could not be scanned three times and is in the dead letter queue (the sweeper sends it to a human)
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt ScanDeadLetterQueue.QueueName }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]
+
+  # The feeds function must run: no invocation in a day is a failure, so a schedule that vanished is caught too.
+  FeedsNotRunningAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: graphrt-marketplace-feeds-not-running
+      AlarmDescription: The feeds function did not run in the last day; after 48 hours every scan is incomplete and goes to a human
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions: [{ Name: FunctionName, Value: !Ref FeedsFunction }]
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]
+
+  FeedsFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: graphrt-marketplace-feeds-failed
+      AlarmDescription: A refresh of the scan feeds failed (a source could not be fetched or its result was refused)
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref FeedsFunction }]
+      Statistic: Sum
+      Period: 43200
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]
+
+  ScannerFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: graphrt-marketplace-scanner-failed
+      AlarmDescription: The scanner function failed (out of memory, timeout or an error); the message is retried and the submission ends in review
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref ScannerFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]
+
+  ReconcileFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: graphrt-marketplace-reconcile-failed
+      AlarmDescription: A finished scan could not be applied to its submission, or the sweep failed
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref ReconcileFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]
+
+  # The sweep runs every 10 minutes; fewer than three runs in an hour means it does not.
+  SweepNotRunningAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: graphrt-marketplace-sweep-not-running
+      AlarmDescription: The sweep of submissions waiting for a scan did not run; a scan that never arrives would wait for a publisher to ask
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions: [{ Name: FunctionName, Value: !Ref ReconcileFunction }]
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]
+
+  # An audit event that could not be written is logged as `audit write failed` by the API and reconcile functions.
+  AuditFailedApiFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApiLogGroup
+      FilterPattern: '"audit write failed"'
+      MetricTransformations:
+        - { MetricNamespace: graphrt-marketplace, MetricName: AuditWriteFailed, MetricValue: '1', DefaultValue: 0 }
+
+  AuditFailedReconcileFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ReconcileLogGroup
+      FilterPattern: '"audit write failed"'
+      MetricTransformations:
+        - { MetricNamespace: graphrt-marketplace, MetricName: AuditWriteFailed, MetricValue: '1', DefaultValue: 0 }
+
+  AuditFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: graphrt-marketplace-audit-write-failed
+      AlarmDescription: An audit event could not be written to the audit bucket
+      Namespace: graphrt-marketplace
+      MetricName: AuditWriteFailed
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]
 
   BlobsOriginAccessControl:
     Type: AWS::CloudFront::OriginAccessControl
@@ -270,5 +644,9 @@ Outputs:
     Value: !GetAtt Distribution.DomainName
   DataBucketName:
     Value: !Ref DataBucket
+  AuditBucketName:
+    Value: !Ref AuditBucket
+  ScanQueueUrl:
+    Value: !Ref ScanQueue
   ApiEndpoint:
     Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com

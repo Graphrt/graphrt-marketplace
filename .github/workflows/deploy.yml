@@ -34,6 +34,8 @@ env:
   AWS_ROLE_ARN: arn:aws:iam::389831884942:role/gha-deploy-graphrt-marketplace
   CFN_EXEC_ROLE_ARN: arn:aws:iam::389831884942:role/graphrt-marketplace-cfn-exec
   ARTIFACTS_BUCKET: graphrt-marketplace-artifacts-389831884942
+  # The scanner and feeds image (one image, tag = <version>-<commit>; the repository's tags are immutable).
+  SCANNER_REPOSITORY: 389831884942.dkr.ecr.ap-southeast-1.amazonaws.com/graphrt-marketplace-scanner
 
 jobs:
   plan:
@@ -81,8 +83,13 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-lambda
-      - run: cargo test --locked
+      - run: cargo test --all-features --locked
       - run: cargo lambda build --release --arm64 --output-format zip --locked
+      - name: Build the scanner and feeds binaries
+        run: |
+          cargo build --release --locked --features engine --bin scanner --bin feeds
+          mkdir -p container/bin
+          install -m 0755 target/release/scanner target/release/feeds container/bin/
       - uses: aws-actions/setup-sam@v2
         with:
           use-installer: true
@@ -90,6 +97,26 @@ jobs:
         with:
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+
+      # The scanner function is a container image: it must be in ECR before the stack is created or updated. The tag
+      # holds the commit, so a change of the rules or the binary without a version bump is a new image and is
+      # deployed (the repository's tags are immutable, the same commit is pushed once).
+      - uses: aws-actions/amazon-ecr-login@v2
+      - name: Push the scanner image
+        id: image
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          COMMIT: ${{ needs.plan.outputs.ref }}
+        run: |
+          set -euo pipefail
+          tag="$VERSION-${COMMIT:0:12}"
+          if aws ecr describe-images --repository-name graphrt-marketplace-scanner --image-ids "imageTag=$tag" >/dev/null 2>&1; then
+            echo "$SCANNER_REPOSITORY:$tag is already in ECR"
+          else
+            docker build --platform linux/amd64 --provenance=false -t "$SCANNER_REPOSITORY:$tag" container
+            docker push "$SCANNER_REPOSITORY:$tag"
+          fi
+          echo "uri=$SCANNER_REPOSITORY:$tag" >> "$GITHUB_OUTPUT"
 
       # CloudFront needs the certificate in us-east-1. It is requested once (DNS validation); until it is ISSUED
       # (the validation CNAME is on Cloudflare) the stack serves only the CloudFront domain.
@@ -131,12 +158,13 @@ jobs:
         env:
           CERTIFICATE_ARN: ${{ steps.certificate.outputs.arn }}
           VERSION: ${{ needs.plan.outputs.version }}
+          IMAGE_URI: ${{ steps.image.outputs.uri }}
         run: |
           set -euo pipefail
           # SAM refuses an empty override; without a certificate the template's empty defaults apply.
-          parameters=(--parameter-overrides "DomainName=-" "CertificateArn=-")
+          parameters=(--parameter-overrides "DomainName=-" "CertificateArn=-" "ScannerImageUri=$IMAGE_URI")
           if [ -n "$CERTIFICATE_ARN" ]; then
-            parameters=(--parameter-overrides "DomainName=$DOMAIN_NAME" "CertificateArn=$CERTIFICATE_ARN")
+            parameters=(--parameter-overrides "DomainName=$DOMAIN_NAME" "CertificateArn=$CERTIFICATE_ARN" "ScannerImageUri=$IMAGE_URI")
           fi
           sam deploy \
             --template-file template.yaml \
@@ -188,6 +216,39 @@ jobs:
             echo "- CloudFront: $base"
             echo "- Health: \`$health\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # What the deploy role can see of the scan pipeline (it may read function configuration and the template, not
+      # invoke anything or read data): each function runs as its own role, the scanner is in the VPC without
+      # internet and runs the image just pushed, and the bucket policy that makes scan records write once is in
+      # the deployed template.
+      - name: Check the scan pipeline
+        env:
+          IMAGE_URI: ${{ steps.image.outputs.uri }}
+          ACCOUNT: "389831884942"
+        run: |
+          set -euo pipefail
+          config() { aws lambda get-function --function-name "graphrt-marketplace-$1" --query Configuration --output json; }
+          expect_role() {
+            role="$(config "$1" | jq -r .Role)"
+            [ "$role" = "arn:aws:iam::$ACCOUNT:role/graphrt-marketplace-$2" ] || { echo "::error::$1 runs as $role, expected graphrt-marketplace-$2"; exit 1; }
+            echo "$1 runs as graphrt-marketplace-$2"
+          }
+          expect_role api api
+          expect_role scanner scanner
+          expect_role feeds feeds
+          expect_role reconcile reconcile
+          scanner="$(config scanner)"
+          [ "$(jq -r '.VpcConfig.SubnetIds | length' <<<"$scanner")" -ge 1 ] || { echo "::error::the scanner is not in the VPC"; exit 1; }
+          [ "$(jq -r '.PackageType' <<<"$scanner")" = Image ] || { echo "::error::the scanner is not an image"; exit 1; }
+          [ "$(config feeds | jq -r '.VpcConfig.VpcId // ""')" = "" ] || { echo "::error::the feeds function is in the VPC"; exit 1; }
+          deployed="$(aws lambda get-function --function-name graphrt-marketplace-scanner --query Code.ImageUri --output text)"
+          echo "scanner image: $deployed"
+          case "$deployed" in "${IMAGE_URI%%:*}"*) ;; *) echo "::error::the scanner runs an image of another repository"; exit 1 ;; esac
+          template="$(aws cloudformation get-template --stack-name "$STACK_NAME" --query TemplateBody --output json)"
+          for sid in ScanRecordsOnlyScanner ScanRecordsWriteOnce; do
+            grep -q "$sid" <<<"$template" || { echo "::error::the bucket policy lacks $sid"; exit 1; }
+          done
+          echo "the scan pipeline is as the template says"
 
       # A manual run of main tags a version that was never tagged (a failed push deploy); a rollback
       # to an earlier tag finds its tag already there.
