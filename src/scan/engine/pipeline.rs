@@ -1717,4 +1717,54 @@ mod tests {
         );
         assert!(codes(&record).contains(&"deps.lockfile_mismatch".to_owned()));
     }
+
+    // ---- Round 3 of the review of PR 7 ----
+
+    /// The payload of RUSTSEC-2026-0650 (and of the review): objects holding `$serde_json::private::RawValue`
+    /// nested 400 deep, each layer a string of 120 brackets. With serde_json 1.0.154 parsing it as a `Value`
+    /// overflows the stack and aborts the process; 1.0.157 answers with an error.
+    fn raw_value_bomb() -> String {
+        let mut nested = "1".to_owned();
+        for _ in 0..400 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        nested
+    }
+
+    #[tokio::test]
+    async fn round3_json_that_aborted_serde_json_1_0_154_is_an_error_not_a_dead_scanner() {
+        let store = fresh_store();
+        let bomb = raw_value_bomb();
+        let sane_package = r#"{"name":"bomb","version":"1.0.0"}"#;
+        let sane_lock = lock_with_dev(&[]);
+        let cases: [(&str, Vec<(&str, &str)>); 3] = [
+            ("bomb-package", vec![("package.json", &bomb)]),
+            (
+                "bomb-lock",
+                vec![("package.json", sane_package), ("package-lock.json", &bomb)],
+            ),
+            (
+                "bomb-both",
+                vec![("package.json", &bomb), ("package-lock.json", &bomb)],
+            ),
+        ];
+        for (id, files) in cases {
+            let record = run(&store, id, &plugin_archive("bomb", &files), None).await;
+            // Never clean, and the scan went on to the end: the process is alive to say so.
+            assert_ne!(
+                record.verdict(),
+                Verdict::Clean,
+                "{id}: {:?}",
+                record.report.findings
+            );
+        }
+        let _ = sane_lock;
+        // The same text goes through the parsers of this service too.
+        assert!(crate::scan::osv::locked_packages(bomb.as_bytes()).is_err());
+        assert!(crate::scan::typosquat::findings(bomb.as_bytes()).is_empty());
+        assert!(crate::scan::osv::lockfile_findings(bomb.as_bytes()).is_empty());
+    }
 }
