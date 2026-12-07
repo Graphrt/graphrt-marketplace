@@ -29,11 +29,11 @@ Parameters:
       action: they show in CloudWatch and wake nobody. This stack cannot create the topic (its role has no SNS).
   ReconcileRoleName:
     Type: String
-    Default: graphrt-marketplace-api
+    Default: graphrt-marketplace-reconcile
     Description: >-
-      Role of the reconcile function. It is the API's role until graphrt-marketplace-reconcile exists in the
-      github-deploy-roles stack (it needs only: read v1/*, write v1/publish/submissions and v1/publish/sweep,
-      copy within v1/publish, append to the audit bucket, read the catalog).
+      Role of the reconcile function and the sweep (github-deploy-roles): reads the catalog, scans, publishers,
+      uploads and submissions, writes submissions and appends to the audit bucket. It has no Bedrock, no queue and
+      cannot write scan records.
   RateLimits:
     Type: String
     Default: '{}'
@@ -125,6 +125,23 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
+          # Scan records are written once and only by the scanner. The identity policies of the other roles carry an
+          # explicit Deny too, but they bind only those roles; this binds every principal (github-deploy-roles README).
+          - Sid: ScanRecordsOnlyScanner
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub ${DataBucket.Arn}/v1/publish/scans/*
+            Condition:
+              ArnNotEquals:
+                aws:PrincipalArn: !Sub arn:aws:iam::${AWS::AccountId}:role/graphrt-marketplace-scanner
+          - Sid: ScanRecordsWriteOnce
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub ${DataBucket.Arn}/v1/publish/scans/*
+            Condition:
+              'Null': { 's3:if-none-match': 'true' }
           - Sid: CloudFrontReadsBlobs
             Effect: Allow
             Principal: { Service: cloudfront.amazonaws.com }

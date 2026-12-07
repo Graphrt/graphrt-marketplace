@@ -24,7 +24,7 @@ S3 event on the pointer -> reconcile (API role) -> submission becomes rejected |
 feeds (container, internet, role graphrt-marketplace-feeds), every 12 hours:
         freshclam -> scan-feeds/clamav/<sha>/{main,daily,bytecode}.cvd, OSV npm dump -> scan-feeds/osv/<sha>-npm.json.gz,
         scan-feeds/manifest.json (name, key, sha256, time of each file; the scanner trusts only what it names)
-reconcile every 10 minutes (sweep): submissions on publish/sweep/open.json that still wait for a scan, or whose
+reconcile every 10 minutes (sweep): submissions on publish/submissions/open-scans.index that still wait for a scan, or whose
         decision was provisional, are decided; a scan that never arrives becomes a review, a late one replaces it
 ```
 
@@ -90,6 +90,25 @@ An independent review (findings 1 to 14) changed these points; each has a regres
 - alarms: feeds not running (no data is a failure), feeds failed, scanner failed, reconcile failed, sweep not
   running, dead letters, audit write failed (log metric filter). They notify `AlarmTopicArn` when set; this stack's
   role cannot create an SNS topic, so the topic comes from github-deploy-roles.
+
+## Roles and network (graphrt-landing-page PR 63)
+
+- **reconcile** and the sweep run as `graphrt-marketplace-reconcile` (reads the catalog, scans, publishers, uploads and
+  submissions, writes submissions, appends to audit; no Bedrock, no queue, cannot write scan records). The sweep list
+  is therefore `publish/submissions/open-scans.index` (not `.json`: the review workflow reads every `.json` there as a
+  submission).
+- **scanner**: S3 only through its VPC gateway endpoint, writes `publish/scans/*` only with `If-None-Match: *` (every
+  record, pointer and per-submission record is written that way). The DNS firewall of its VPC answers only
+  `s3.ap-southeast-1.amazonaws.com` and `graphrt-marketplace-<account>.s3.ap-southeast-1.amazonaws.com`, so the
+  scanner builds its AWS configuration from the Lambda environment alone (`store::scanner_sdk_config`: region and
+  credentials from the environment, no IMDS, no STS, no other endpoint). Tests: the SDK's request goes to the
+  regional virtual host name for every key.
+- **feeds** has no queue access. **API, publish and cfn-exec** are denied writing scan records; the bucket policy of
+  this stack (`ScanRecordsOnlyScanner`, `ScanRecordsWriteOnce`) denies it to every other principal and to a write
+  without `If-None-Match`.
+- `deploy.yml` checks after the deploy that each function runs as its own role, that the scanner is in the VPC with
+  the pushed image, that feeds is not, and that the deployed template carries the two bucket policy statements. The
+  deploy role cannot invoke functions or read data, so the end to end test is the live test after the deploy.
 
 ## Failure behaviour
 

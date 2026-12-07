@@ -463,3 +463,119 @@ impl PublishStore for SharedMemoryStore {
         Ok(format!("https://upload.test/{key}?size={size}"))
     }
 }
+
+/// The AWS configuration of the scanner, which runs where DNS answers only `s3.<region>.amazonaws.com` and
+/// `<bucket>.s3.<region>.amazonaws.com` and the only route is S3: the region is the function's own (`AWS_REGION`),
+/// the credentials are the ones Lambda puts in the environment, and nothing else is consulted, so there is no
+/// instance metadata call, no STS and no endpoint of another name. A missing variable is an error at start, not
+/// a fallback to something that would need the network.
+pub async fn scanner_sdk_config() -> Result<aws_config::SdkConfig, String> {
+    let region = std::env::var("AWS_REGION").map_err(|_| "AWS_REGION is not set".to_owned())?;
+    Ok(aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new(region))
+        .credentials_provider(
+            aws_config::environment::EnvironmentVariableCredentialsProvider::new(),
+        )
+        .load()
+        .await)
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+    use aws_sdk_s3::config::Credentials;
+    use aws_sdk_s3::presigning::PresigningConfig;
+
+    /// The host a request for this bucket goes to, from the presigned URL the SDK builds offline.
+    async fn host_of(config: &aws_config::SdkConfig, bucket: &str, key: &str) -> String {
+        let client = aws_sdk_s3::Client::new(config);
+        let request = client
+            .get_object()
+            .bucket(bucket)
+            .key(key)
+            .presigned(PresigningConfig::expires_in(std::time::Duration::from_secs(60)).unwrap())
+            .await
+            .unwrap();
+        let uri = request.uri().to_owned();
+        uri.strip_prefix("https://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn the_scanner_s3_client_goes_to_the_regional_virtual_host_endpoint_only() {
+        let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .region(aws_config::Region::new("ap-southeast-1"))
+            .credentials_provider(Credentials::new(
+                "AKIDEXAMPLE",
+                "secret",
+                None,
+                None,
+                "test",
+            ))
+            .load()
+            .await;
+        // The two names the DNS firewall of the scanner's VPC resolves (graphrt-landing-page PR 63).
+        let host = host_of(
+            &config,
+            "graphrt-marketplace-389831884942",
+            "v1/publish/uploads/x.tar.gz",
+        )
+        .await;
+        assert_eq!(
+            host,
+            "graphrt-marketplace-389831884942.s3.ap-southeast-1.amazonaws.com"
+        );
+        assert_eq!(
+            host_of(
+                &config,
+                "graphrt-marketplace-389831884942",
+                "v1/scan-feeds/manifest.json"
+            )
+            .await,
+            host,
+            "every key goes to that one host"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_scanner_config_needs_nothing_but_the_lambda_environment() {
+        // Not Lambda: no region, an error at start instead of a search that would need IMDS.
+        // SAFETY: tests of this module are the only ones that touch these variables and none runs concurrently
+        // with another that reads them.
+        let had_region = std::env::var("AWS_REGION").ok();
+        unsafe { std::env::remove_var("AWS_REGION") };
+        assert!(scanner_sdk_config().await.is_err());
+        unsafe {
+            std::env::set_var("AWS_REGION", "ap-southeast-1");
+            std::env::set_var("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "secret");
+            std::env::set_var("AWS_SESSION_TOKEN", "token");
+        }
+        let config = scanner_sdk_config().await.unwrap();
+        assert_eq!(
+            config
+                .region()
+                .map(|region| region.as_ref().to_owned())
+                .as_deref(),
+            Some("ap-southeast-1")
+        );
+        assert_eq!(
+            host_of(&config, "graphrt-marketplace-389831884942", "k").await,
+            "graphrt-marketplace-389831884942.s3.ap-southeast-1.amazonaws.com"
+        );
+        unsafe {
+            std::env::remove_var("AWS_ACCESS_KEY_ID");
+            std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+            std::env::remove_var("AWS_SESSION_TOKEN");
+            match had_region {
+                Some(value) => std::env::set_var("AWS_REGION", value),
+                None => std::env::remove_var("AWS_REGION"),
+            }
+        }
+    }
+}

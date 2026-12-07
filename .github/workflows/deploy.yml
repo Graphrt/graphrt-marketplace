@@ -217,6 +217,39 @@ jobs:
             echo "- Health: \`$health\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # What the deploy role can see of the scan pipeline (it may read function configuration and the template, not
+      # invoke anything or read data): each function runs as its own role, the scanner is in the VPC without
+      # internet and runs the image just pushed, and the bucket policy that makes scan records write once is in
+      # the deployed template.
+      - name: Check the scan pipeline
+        env:
+          IMAGE_URI: ${{ steps.image.outputs.uri }}
+          ACCOUNT: "389831884942"
+        run: |
+          set -euo pipefail
+          config() { aws lambda get-function --function-name "graphrt-marketplace-$1" --query Configuration --output json; }
+          expect_role() {
+            role="$(config "$1" | jq -r .Role)"
+            [ "$role" = "arn:aws:iam::$ACCOUNT:role/graphrt-marketplace-$2" ] || { echo "::error::$1 runs as $role, expected graphrt-marketplace-$2"; exit 1; }
+            echo "$1 runs as graphrt-marketplace-$2"
+          }
+          expect_role api api
+          expect_role scanner scanner
+          expect_role feeds feeds
+          expect_role reconcile reconcile
+          scanner="$(config scanner)"
+          [ "$(jq -r '.VpcConfig.SubnetIds | length' <<<"$scanner")" -ge 1 ] || { echo "::error::the scanner is not in the VPC"; exit 1; }
+          [ "$(jq -r '.PackageType' <<<"$scanner")" = Image ] || { echo "::error::the scanner is not an image"; exit 1; }
+          [ "$(config feeds | jq -r '.VpcConfig.VpcId // ""')" = "" ] || { echo "::error::the feeds function is in the VPC"; exit 1; }
+          deployed="$(aws lambda get-function --function-name graphrt-marketplace-scanner --query Code.ImageUri --output text)"
+          echo "scanner image: $deployed"
+          case "$deployed" in "${IMAGE_URI%%:*}"*) ;; *) echo "::error::the scanner runs an image of another repository"; exit 1 ;; esac
+          template="$(aws cloudformation get-template --stack-name "$STACK_NAME" --query TemplateBody --output json)"
+          for sid in ScanRecordsOnlyScanner ScanRecordsWriteOnce; do
+            grep -q "$sid" <<<"$template" || { echo "::error::the bucket policy lacks $sid"; exit 1; }
+          done
+          echo "the scan pipeline is as the template says"
+
       # A manual run of main tags a version that was never tagged (a failed push deploy); a rollback
       # to an earlier tag finds its tag already there.
       - name: Tag the deployed version

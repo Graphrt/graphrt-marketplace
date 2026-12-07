@@ -1649,7 +1649,7 @@ mod tests {
         )
         .await;
         let index: crate::reconcile::SweepIndex =
-            serde_json::from_slice(&context.store.read("publish/sweep/open.json").unwrap())
+            serde_json::from_slice(&context.store.read(crate::reconcile::SWEEP_KEY).unwrap())
                 .unwrap();
         assert_eq!(
             index

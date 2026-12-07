@@ -43,7 +43,8 @@ async fn main() -> Result<(), Error> {
     let bucket =
         std::env::var("MARKETPLACE_BUCKET").map_err(|_| "MARKETPLACE_BUCKET is not set")?;
     let prefix = std::env::var("MARKETPLACE_PREFIX").unwrap_or_else(|_| "v1/".to_owned());
-    let config = aws_config::load_from_env().await;
+    // Only the Lambda environment: this VPC resolves no other name than the regional S3 endpoints.
+    let config = graphrt_marketplace::store::scanner_sdk_config().await?;
     let store = S3Store::new(aws_sdk_s3::Client::new(&config), bucket, prefix);
     let malware = ClamScanner {
         binary: std::env::var("CLAMSCAN")
