@@ -24,7 +24,7 @@ S3 event on the pointer -> reconcile (API role) -> submission becomes rejected |
 feeds (container, internet, role graphrt-marketplace-feeds), every 12 hours:
         freshclam -> scan-feeds/clamav/<sha>/{main,daily,bytecode}.cvd, OSV npm dump -> scan-feeds/osv/<sha>-npm.json.gz,
         scan-feeds/manifest.json (name, key, sha256, time of each file; the scanner trusts only what it names)
-reconcile every 10 minutes (sweep): submissions on publish/submissions/open-scans.index that still wait for a scan, or whose
+reconcile every 10 minutes (sweep): submissions on publish/sweep/open.json that still wait for a scan, or whose
         decision was provisional, are decided; a scan that never arrives becomes a review, a late one replaces it
 ```
 
@@ -88,15 +88,14 @@ An independent review (findings 1 to 14) changed these points; each has a regres
 - ClamAV encrypted files are a review (`--alert-encrypted`), only `Heuristics.Limits.*` is "incomplete";
 - audit keys include the account and a nonce; the reconcile log names the submission only;
 - alarms: feeds not running (no data is a failure), feeds failed, scanner failed, reconcile failed, sweep not
-  running, dead letters, audit write failed (log metric filter). They notify `AlarmTopicArn` when set; this stack's
-  role cannot create an SNS topic, so the topic comes from github-deploy-roles.
+  running, dead letters, audit write failed (log metric filter). They notify the SNS topic of github-deploy-roles
+  (export `graphrt-marketplace-alarm-topic-arn`).
 
 ## Roles and network (graphrt-landing-page PR 63)
 
 - **reconcile** and the sweep run as `graphrt-marketplace-reconcile` (reads the catalog, scans, publishers, uploads and
   submissions, writes submissions, appends to audit; no Bedrock, no queue, cannot write scan records). The sweep list
-  is therefore `publish/submissions/open-scans.index` (not `.json`: the review workflow reads every `.json` there as a
-  submission).
+  is `publish/sweep/open.json`, the one document of that prefix the role may read and write.
 - **scanner**: S3 only through its VPC gateway endpoint, writes `publish/scans/*` only with `If-None-Match: *` (every
   record, pointer and per-submission record is written that way). The DNS firewall of its VPC answers only
   `s3.ap-southeast-1.amazonaws.com` and `graphrt-marketplace-<account>.s3.ap-southeast-1.amazonaws.com`, so the

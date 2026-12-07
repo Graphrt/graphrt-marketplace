@@ -21,12 +21,6 @@ Parameters:
     Description: >-
       The scanner and feeds container image in ECR (graphrt-marketplace-scanner, immutable tags). deploy.yml builds
       and pushes it first and passes the tag of the version being deployed.
-  AlarmTopicArn:
-    Type: String
-    Default: '-'
-    Description: >-
-      SNS topic the alarms notify (the people who answer for the scan pipeline). '-' creates the alarms without an
-      action: they show in CloudWatch and wake nobody. This stack cannot create the topic (its role has no SNS).
   ReconcileRoleName:
     Type: String
     Default: graphrt-marketplace-reconcile
@@ -40,7 +34,6 @@ Parameters:
     Description: JSON of per account publish limits (see RateLimits in src/publish.rs); {} keeps the defaults.
 
 Conditions:
-  HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, '-']]
   HasDomain: !And
     - !Not [!Equals [!Ref DomainName, '-']]
     - !Not [!Equals [!Ref CertificateArn, '-']]
@@ -408,7 +401,8 @@ Resources:
                   - { Name: prefix, Value: v1/publish/scans/by-submission/ }
                   - { Name: suffix, Value: .json }
 
-  # Alarms notify AlarmTopicArn when it is set. Missing data is a failure for the ones that must always have data.
+  # Alarms notify the SNS topic of the github-deploy-roles stack (export graphrt-marketplace-alarm-topic-arn). Missing
+  # data is a failure for the ones that must always have data.
   ScanDeadLetterAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -423,7 +417,7 @@ Resources:
       Threshold: 0
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
-      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+      AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]
 
   # The feeds function must run: no invocation in a day is a failure, so a schedule that vanished is caught too.
   FeedsNotRunningAlarm:
@@ -440,7 +434,7 @@ Resources:
       Threshold: 1
       ComparisonOperator: LessThanThreshold
       TreatMissingData: breaching
-      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+      AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]
 
   FeedsFailedAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -456,7 +450,7 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
-      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+      AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]
 
   ScannerFailedAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -472,7 +466,7 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
-      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+      AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]
 
   ReconcileFailedAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -488,7 +482,7 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
-      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+      AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]
 
   # The sweep runs every 10 minutes; fewer than three runs in an hour means it does not.
   SweepNotRunningAlarm:
@@ -505,7 +499,7 @@ Resources:
       Threshold: 3
       ComparisonOperator: LessThanThreshold
       TreatMissingData: breaching
-      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+      AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]
 
   # An audit event that could not be written is logged as `audit write failed` by the API and reconcile functions.
   AuditFailedApiFilter:
@@ -537,7 +531,7 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
-      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+      AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]
 
   BlobsOriginAccessControl:
     Type: AWS::CloudFront::OriginAccessControl

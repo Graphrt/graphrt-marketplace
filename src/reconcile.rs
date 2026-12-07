@@ -276,10 +276,9 @@ async fn real_record<S: PublishStore>(
 }
 
 /// The submissions that still wait for a scan, or have a provisional decision a late record may replace. The API
-/// role cannot list the bucket, so this one document is the list. It lives under `publish/submissions/`, the one
-/// prefix both the API and the reconcile role may write; it is not `.json`, because the review workflow reads every
-/// `.json` of that prefix as a submission.
-pub const SWEEP_KEY: &str = "publish/submissions/open-scans.index";
+/// role cannot list the bucket, so this one document is the list; the reconcile role may read and write that
+/// document and no other under `publish/sweep/`.
+pub const SWEEP_KEY: &str = "publish/sweep/open.json";
 /// A provisional decision is watched this long for a late record.
 const PROVISIONAL_WATCH_SECONDS: u64 = 24 * 3600;
 const SWEEP_ATTEMPTS: usize = 6;

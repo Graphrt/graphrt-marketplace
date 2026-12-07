@@ -104,8 +104,9 @@ fn nothing_but_the_api_may_queue_and_the_alarms_exist() {
         "AuditFailedAlarm",
     ] {
         assert!(
-            resource(name).contains("AlarmActions: !If [HasAlarmTopic"),
-            "{name} notifies the topic when it is set"
+            resource(name)
+                .contains("AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]"),
+            "{name} notifies the alarm topic"
         );
     }
     assert!(resource("AuditFailedApiFilter").contains("audit write failed"));
