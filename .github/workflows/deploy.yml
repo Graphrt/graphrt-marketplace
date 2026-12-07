@@ -166,6 +166,8 @@ jobs:
           if [ -n "$CERTIFICATE_ARN" ]; then
             parameters=(--parameter-overrides "DomainName=$DOMAIN_NAME" "CertificateArn=$CERTIFICATE_ARN" "ScannerImageUri=$IMAGE_URI")
           fi
+          # The image is already in ECR (step above, passed as ScannerImageUri); sam deploy still wants to know the
+          # repository of each image function, and has nothing to build or push for it.
           sam deploy \
             --template-file template.yaml \
             --stack-name "$STACK_NAME" \
@@ -176,6 +178,8 @@ jobs:
             --capabilities CAPABILITY_AUTO_EXPAND \
             --no-confirm-changeset \
             --no-fail-on-empty-changeset \
+            --image-repositories "ScannerFunction=$SCANNER_REPOSITORY" \
+            --image-repositories "FeedsFunction=$SCANNER_REPOSITORY" \
             "${parameters[@]}" \
             --tags "app=graphrt-marketplace" "version=$VERSION"
 
