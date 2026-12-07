@@ -12,6 +12,16 @@ pub struct YaraEngine {
     rules: Rules,
 }
 
+/// First 12 hex digits of the sha256 of the rules: part of the scanner's version, so a change of the rules without a
+/// version bump is not mistaken for the same scanner when records are reused.
+pub fn rules_digest() -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(RULES.as_bytes()))
+        .chars()
+        .take(12)
+        .collect()
+}
+
 impl YaraEngine {
     pub fn new() -> Result<Self, String> {
         let mut compiler = yara_x::Compiler::new();

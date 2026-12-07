@@ -221,6 +221,7 @@ mod tests {
                 bytes: 1,
                 version: None,
                 count: None,
+                malicious: None,
                 fetched_at: fresh.clone(),
             })
             .collect();

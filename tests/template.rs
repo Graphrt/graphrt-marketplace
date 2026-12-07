@@ -111,3 +111,95 @@ fn nothing_but_the_api_may_queue_and_the_alarms_exist() {
     }
     assert!(resource("AuditFailedApiFilter").contains("audit write failed"));
 }
+
+#[test]
+fn every_alarm_of_the_template_has_an_action() {
+    // Not a list of names: every `AWS::CloudWatch::Alarm` there is or will be. An alarm nobody hears is not one.
+    let alarms: Vec<&str> = TEMPLATE
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.trim() == "Type: AWS::CloudWatch::Alarm")
+        .map(|(at, _)| {
+            TEMPLATE
+                .lines()
+                .take(at)
+                .last()
+                .unwrap_or_default()
+                .trim()
+                .trim_end_matches(':')
+        })
+        .collect();
+    assert!(alarms.len() >= 7, "{alarms:?}");
+    for name in alarms {
+        let alarm = resource(name);
+        assert!(
+            alarm.contains("AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]"),
+            "{name} has no action"
+        );
+        assert!(
+            alarm.contains("TreatMissingData:"),
+            "{name} says what no data means"
+        );
+    }
+}
+
+#[test]
+fn the_alarms_that_must_always_have_data_treat_no_data_as_a_failure() {
+    for name in ["FeedsNotRunningAlarm", "SweepNotRunningAlarm"] {
+        assert!(
+            resource(name).contains("TreatMissingData: breaching"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn every_function_has_its_log_group_in_the_template_with_a_name_its_role_allows() {
+    // The roles may write `/aws/lambda/graphrt-marketplace-<role>*` and have no `logs:CreateLogGroup`: a function
+    // whose group is not created by this template logs nowhere, silently.
+    for (function, group, name) in [
+        (
+            "ApiFunction",
+            "ApiLogGroup",
+            "/aws/lambda/graphrt-marketplace-api",
+        ),
+        (
+            "ScannerFunction",
+            "ScannerLogGroup",
+            "/aws/lambda/graphrt-marketplace-scanner",
+        ),
+        (
+            "FeedsFunction",
+            "FeedsLogGroup",
+            "/aws/lambda/graphrt-marketplace-feeds",
+        ),
+        (
+            "ReconcileFunction",
+            "ReconcileLogGroup",
+            "/aws/lambda/graphrt-marketplace-reconcile",
+        ),
+    ] {
+        let group_text = resource(group);
+        assert!(group_text.contains("Type: AWS::Logs::LogGroup"), "{group}");
+        assert!(
+            group_text.contains(&format!("LogGroupName: {name}\n")),
+            "{group} is named {name}"
+        );
+        assert!(
+            group_text.contains("RetentionInDays: 14"),
+            "{group} has a retention"
+        );
+        let function_text = resource(function);
+        assert!(
+            function_text.contains(&format!("DependsOn: {group}")),
+            "{function} waits for its log group"
+        );
+        assert!(
+            function_text.contains(&format!(
+                "FunctionName: graphrt-marketplace-{}",
+                name.rsplit('-').next().unwrap()
+            )),
+            "{function}"
+        );
+    }
+}

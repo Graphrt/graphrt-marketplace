@@ -92,6 +92,9 @@ pub struct FeedEntry {
     /// Records in the file (advisories of the index), to refuse a refresh that shrinks a feed.
     #[serde(default)]
     pub count: Option<u64>,
+    /// Of those, the `MAL-*` reports (a hijacked source can keep a canary and drop the rest).
+    #[serde(default)]
+    pub malicious: Option<u64>,
     /// When the feed function last confirmed this file against its source.
     pub fetched_at: String,
 }

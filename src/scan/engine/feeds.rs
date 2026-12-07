@@ -31,10 +31,16 @@ pub struct FeedLimits {
     /// Packages and advisories the npm dump has (2026: about 228,000 and 236,000).
     pub min_packages: usize,
     pub min_advisories: usize,
+    /// `MAL-*` reports a real dump has (2026: about 225,000 of its 236,000 advisories): the blocking rests on them.
+    pub min_malicious: usize,
     /// A feed that shrinks by more than this share against the one in use is refused.
     pub max_shrink: f64,
-    /// Malicious package every real dump has: `(name, version)` of a `MAL-*` advisory.
-    pub canary: Option<(String, String)>,
+    /// The same for the `MAL-*` reports, which a hijacked source can drop while keeping the totals plausible.
+    pub max_shrink_malicious: f64,
+    /// Malicious packages every real dump has, `(name, version)`: all but one must be in the dump.
+    pub canaries: Vec<(String, String)>,
+    /// A dump whose `Last-Modified` is older than this is a frozen source and is refused (seconds).
+    pub max_age_seconds: u64,
     /// Unpacked bytes of the dump.
     pub max_unpacked: u64,
 }
@@ -44,8 +50,19 @@ impl Default for FeedLimits {
         Self {
             min_packages: 150_000,
             min_advisories: 150_000,
+            min_malicious: 150_000,
             max_shrink: 0.2,
-            canary: Some(("node-ipc".to_owned(), "10.1.1".to_owned())),
+            max_shrink_malicious: 0.05,
+            canaries: [
+                ("node-ipc", "10.1.1"),
+                ("arpan-package", "2.0.5"),
+                ("atez", "1.0.0"),
+                ("atezzz", "3.0.0"),
+            ]
+            .iter()
+            .map(|(name, version)| ((*name).to_owned(), (*version).to_owned()))
+            .collect(),
+            max_age_seconds: 7 * 86_400,
             max_unpacked: 3 << 30,
         }
     }
@@ -57,8 +74,11 @@ impl FeedLimits {
         Self {
             min_packages: 1,
             min_advisories: 1,
+            min_malicious: 0,
             max_shrink: 1.0,
-            canary: None,
+            max_shrink_malicious: 1.0,
+            canaries: Vec::new(),
+            max_age_seconds: u64::MAX,
             max_unpacked: 1 << 30,
         }
     }
@@ -293,6 +313,7 @@ impl<S: FileStore> FeedsJob<S> {
                     bytes: size,
                     version,
                     count: None,
+                    malicious: None,
                     fetched_at: now_iso(),
                 },
             );
@@ -330,6 +351,14 @@ impl<S: FileStore> FeedsJob<S> {
             .get("last-modified")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        // A source that stopped being updated still answers: its age is the one thing the answer says.
+        if self.limits.max_age_seconds != u64::MAX {
+            check_age(
+                version.as_deref(),
+                crate::clock::now_unix(),
+                self.limits.max_age_seconds,
+            )?;
+        }
         let mut file = tokio::fs::File::create(&archive)
             .await
             .map_err(|failure| failure.to_string())?;
@@ -353,6 +382,7 @@ impl<S: FileStore> FeedsJob<S> {
             .await
             .map_err(|failure| failure.to_string())??;
         let advisories: usize = index.packages.values().map(Vec::len).sum();
+        let malicious_total = index.malicious_count();
         self.check_index(&index, advisories, manifest.entry(FEED_OSV))?;
         let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
         serde_json::to_writer(&mut encoder, &index).map_err(|failure| failure.to_string())?;
@@ -396,6 +426,7 @@ impl<S: FileStore> FeedsJob<S> {
                 bytes,
                 version,
                 count: Some(advisories as u64),
+                malicious: Some(malicious_total as u64),
                 fetched_at: now_iso(),
             },
         );
@@ -418,14 +449,28 @@ impl<S: FileStore> FeedsJob<S> {
                 limits.min_advisories
             ));
         }
-        if let Some((name, version)) = &limits.canary
-            && !index
-                .advisories(name, version)
-                .iter()
-                .any(|advisory| advisory.malicious)
-        {
+        let malicious = index.malicious_count();
+        if malicious < limits.min_malicious {
             return Err(format!(
-                "the dump does not report {name}@{version} as malicious"
+                "the dump has {malicious} malicious package reports, fewer than the {} it must have",
+                limits.min_malicious
+            ));
+        }
+        let missing: Vec<String> = limits
+            .canaries
+            .iter()
+            .filter(|(name, version)| {
+                !index
+                    .advisories(name, version)
+                    .iter()
+                    .any(|advisory| advisory.malicious)
+            })
+            .map(|(name, version)| format!("{name}@{version}"))
+            .collect();
+        if missing.len() > 1 {
+            return Err(format!(
+                "the dump does not report {} as malicious",
+                missing.join(", ")
             ));
         }
         if let Some(before) = previous.and_then(|entry| entry.count)
@@ -435,8 +480,49 @@ impl<S: FileStore> FeedsJob<S> {
                 "the dump shrank from {before} to {advisories} advisories"
             ));
         }
+        if let Some(before) = previous.and_then(|entry| entry.malicious)
+            && (malicious as f64) < (before as f64) * (1.0 - limits.max_shrink_malicious)
+        {
+            return Err(format!(
+                "the malicious package reports shrank from {before} to {malicious}"
+            ));
+        }
         Ok(())
     }
+}
+
+/// Unix seconds of an HTTP date (`Mon, 07 Dec 2026 15:33:36 GMT`).
+pub fn http_date(text: &str) -> Option<u64> {
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    let [_, day, month, year, time, "GMT"] = parts.as_slice() else {
+        return None;
+    };
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|name| name == month)?
+        + 1;
+    crate::clock::unix_from_iso(&format!("{year}-{month:02}-{:0>2}T{time}Z", day))
+}
+
+/// The dump must say when it was made, and that must be recent (and not in the future).
+pub fn check_age(last_modified: Option<&str>, now: u64, max_age: u64) -> Result<(), String> {
+    let Some(made) = last_modified.and_then(http_date) else {
+        return Err(
+            "the dump does not say when it was made (no readable Last-Modified)".to_owned(),
+        );
+    };
+    if made > now + 3600 {
+        return Err("the dump is dated in the future".to_owned());
+    }
+    if now.saturating_sub(made) > max_age {
+        return Err(format!(
+            "the dump is {} days old, the source is not being updated",
+            now.saturating_sub(made) / 86_400
+        ));
+    }
+    Ok(())
 }
 
 /// Reduces the dump to the index. A record that does not parse is skipped (and counted in the log).
@@ -555,6 +641,12 @@ mod tests {
         index
     }
 
+    fn malware(name: &str, version: &str, number: usize) -> String {
+        format!(
+            r#"{{"id":"MAL-2022-{number}","affected":[{{"package":{{"ecosystem":"npm","name":"{name}"}},"versions":["{version}"]}}]}}"#
+        )
+    }
+
     #[test]
     fn a_small_or_canary_less_or_shrunken_dump_is_refused() {
         let dump = index_of(&[MAL]);
@@ -564,18 +656,29 @@ mod tests {
                 .check_index(&dump, 1, None)
                 .is_err()
         );
-        // The canary must be reported as malicious.
+        // All but one canary must be reported as malicious.
         let strict = FeedLimits {
-            canary: Some(("evil".into(), "1.0.0".into())),
+            canaries: vec![
+                ("evil".into(), "1.0.0".into()),
+                ("gone".into(), "1.0.0".into()),
+            ],
             ..FeedLimits::lenient()
         };
-        assert!(job(strict.clone()).check_index(&dump, 1, None).is_ok());
-        let other = index_of(&[
-            r#"{"id":"GHSA-1","affected":[{"package":{"ecosystem":"npm","name":"evil"},"versions":["1.0.0"]}]}"#,
-        ]);
         assert!(
-            job(strict).check_index(&other, 1, None).is_err(),
-            "a GHSA is not the canary's MAL record"
+            job(strict.clone()).check_index(&dump, 1, None).is_ok(),
+            "one missing is allowed"
+        );
+        let strict = FeedLimits {
+            canaries: vec![
+                ("evil".into(), "1.0.0".into()),
+                ("gone".into(), "1.0.0".into()),
+                ("gone2".into(), "1.0.0".into()),
+            ],
+            ..strict
+        };
+        assert!(
+            job(strict).check_index(&dump, 1, None).is_err(),
+            "two missing is a dump without its reports"
         );
         // Shrinking by more than a fifth keeps the index in use.
         let limits = FeedLimits {
@@ -589,6 +692,7 @@ mod tests {
             bytes: 1,
             version: None,
             count: Some(100),
+            malicious: None,
             fetched_at: now_iso(),
         };
         assert!(
@@ -597,6 +701,69 @@ mod tests {
                 .is_err()
         );
         assert!(job(limits).check_index(&dump, 80, Some(&previous)).is_ok());
+    }
+
+    #[test]
+    fn finding_f_a_dump_that_keeps_its_size_and_a_canary_but_drops_the_malware_reports_is_refused()
+    {
+        // The review's case: padding packages, one canary, previously 165,000.
+        let mut records: Vec<String> = (0..60).map(|n| format!(r#"{{"id":"GHSA-{n}","affected":[{{"package":{{"ecosystem":"npm","name":"pad-{n}"}},"versions":["1.0.0"]}}]}}"#)).collect();
+        records.push(malware("node-ipc", "10.1.1", 1));
+        let refs: Vec<&str> = records.iter().map(String::as_str).collect();
+        let hijacked = index_of(&refs);
+        let advisories: usize = hijacked.packages.values().map(Vec::len).sum();
+        let limits = FeedLimits {
+            min_malicious: 50,
+            canaries: vec![("node-ipc".into(), "10.1.1".into())],
+            ..FeedLimits::lenient()
+        };
+        assert!(
+            job(limits.clone())
+                .check_index(&hijacked, advisories, None)
+                .is_err(),
+            "too few malware reports for a real dump"
+        );
+        // And against the one in use: the totals are about the same but the reports are 1 of 100.
+        let limits = FeedLimits {
+            max_shrink_malicious: 0.05,
+            ..FeedLimits::lenient()
+        };
+        let previous = FeedEntry {
+            name: FEED_OSV.into(),
+            key: "k".into(),
+            sha256: "s".into(),
+            bytes: 1,
+            version: None,
+            count: Some(61),
+            malicious: Some(100),
+            fetched_at: now_iso(),
+        };
+        assert!(
+            job(limits)
+                .check_index(&hijacked, advisories, Some(&previous))
+                .unwrap_err()
+                .contains("malicious package reports shrank")
+        );
+    }
+
+    #[test]
+    fn finding_f_a_dump_must_be_recent() {
+        let now = http_date("Mon, 07 Dec 2026 16:00:00 GMT").unwrap();
+        assert_eq!(crate::clock::iso_from_unix(now), "2026-12-07T16:00:00Z");
+        let week = 7 * 86_400;
+        assert!(check_age(Some("Mon, 07 Dec 2026 15:33:36 GMT"), now, week).is_ok());
+        assert!(
+            check_age(Some("Mon, 30 Nov 2026 15:00:00 GMT"), now, week)
+                .unwrap_err()
+                .contains("not being updated")
+        );
+        assert!(
+            check_age(Some("Tue, 08 Dec 2026 18:00:00 GMT"), now, week)
+                .unwrap_err()
+                .contains("future")
+        );
+        assert!(check_age(None, now, week).is_err());
+        assert!(check_age(Some("yesterday"), now, week).is_err());
     }
 
     #[test]
@@ -620,6 +787,7 @@ mod tests {
             bytes: 1000,
             version: Some("100".into()),
             count: None,
+            malicious: None,
             fetched_at: now_iso(),
         };
         assert!(check_cvd("daily.cvd", Some(&previous), 1000, Some("100")).is_ok());

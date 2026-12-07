@@ -151,6 +151,15 @@ impl OsvIndex {
         }
     }
 
+    /// Advisories that are `MAL-*` reports: the part of the dump the blocking rests on.
+    pub fn malicious_count(&self) -> usize {
+        self.packages
+            .values()
+            .flatten()
+            .filter(|advisory| advisory.malicious)
+            .count()
+    }
+
     pub fn advisories(&self, name: &str, version: &str) -> Vec<&Advisory> {
         let parsed = Version::parse(version).ok();
         self.packages
@@ -224,32 +233,82 @@ pub struct LockedPackage {
     pub version: String,
 }
 
-/// The packages of a `package-lock.json` v2 or v3 (`packages`), links apart. The `dev` flag is written by the
-/// publisher and `npm ci` installs those packages too, so they are all matched.
-pub fn locked_packages(lockfile: &[u8]) -> Result<Vec<LockedPackage>, String> {
+const REGISTRY: &str = "https://registry.npmjs.org/";
+
+/// Version without build metadata (`10.1.1+build.1` is `10.1.1` to every comparison of versions).
+fn normalized(version: &str) -> &str {
+    version.split_once('+').map_or(version, |(base, _)| base)
+}
+
+/// The name and version `npm ci` installs, which come from the tarball URL of the lockfile entry
+/// (`https://registry.npmjs.org/<name>/-/<basename>-<version>.tgz`), not from the `name` and `version` fields the
+/// publisher also writes there.
+pub fn from_resolved(resolved: &str) -> Option<(String, String)> {
+    let rest = resolved.strip_prefix(REGISTRY)?;
+    let (name, file) = rest.split_once("/-/")?;
+    let name = name.replace("%2f", "/").replace("%2F", "/");
+    let basename = name.rsplit('/').next()?;
+    let version = file
+        .strip_suffix(".tgz")?
+        .strip_prefix(basename)?
+        .strip_prefix('-')?;
+    (!name.is_empty() && !version.is_empty()).then(|| (name, normalized(version).to_owned()))
+}
+
+struct Entry<'a> {
+    path: &'a str,
+    claimed_name: Option<String>,
+    claimed_version: Option<&'a str>,
+    resolved: Option<&'a str>,
+    bundled: bool,
+}
+
+fn entries(lockfile: &[u8]) -> Result<Vec<(String, Value)>, String> {
     let value: Value = serde_json::from_slice(lockfile).map_err(|failure| failure.to_string())?;
     let Some(packages) = value.get("packages").and_then(Value::as_object) else {
         return Err("the lockfile has no `packages` (not lockfile version 2 or 3)".to_owned());
     };
-    let mut found = Vec::new();
-    for (path, entry) in packages {
-        if path.is_empty() || entry.get("link").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        let name = entry
+    Ok(packages
+        .iter()
+        .filter(|(path, entry)| {
+            !path.is_empty() && entry.get("link").and_then(Value::as_bool) != Some(true)
+        })
+        .map(|(path, entry)| (path.clone(), entry.clone()))
+        .collect())
+}
+
+fn view<'a>(path: &'a str, entry: &'a Value) -> Entry<'a> {
+    Entry {
+        path,
+        claimed_name: entry
             .get("name")
             .and_then(Value::as_str)
             .map(str::to_owned)
             .or_else(|| {
                 path.rsplit_once("node_modules/")
                     .map(|(_, name)| name.to_owned())
-            });
-        let version = entry.get("version").and_then(Value::as_str);
-        if let (Some(name), Some(version)) = (name, version) {
+            }),
+        claimed_version: entry.get("version").and_then(Value::as_str),
+        resolved: entry.get("resolved").and_then(Value::as_str),
+        bundled: entry.get("inBundle").and_then(Value::as_bool) == Some(true),
+    }
+}
+
+/// The packages of a `package-lock.json` v2 or v3 (`packages`), links apart. The `dev` flag is written by the
+/// publisher and `npm ci` installs those packages too, so they are all matched. A package is matched under what
+/// the lockfile claims and under what its tarball URL says it is, so a lie about either does not hide it.
+pub fn locked_packages(lockfile: &[u8]) -> Result<Vec<LockedPackage>, String> {
+    let mut found = Vec::new();
+    for (path, entry) in entries(lockfile)? {
+        let entry = view(&path, &entry);
+        if let (Some(name), Some(version)) = (&entry.claimed_name, entry.claimed_version) {
             found.push(LockedPackage {
-                name,
-                version: version.to_owned(),
+                name: name.clone(),
+                version: normalized(version).to_owned(),
             });
+        }
+        if let Some((name, version)) = entry.resolved.and_then(from_resolved) {
+            found.push(LockedPackage { name, version });
         }
     }
     found.sort_by(|left, right| {
@@ -259,6 +318,62 @@ pub fn locked_packages(lockfile: &[u8]) -> Result<Vec<LockedPackage>, String> {
     });
     found.dedup();
     Ok(found)
+}
+
+/// A lockfile entry whose `name` or `version` is not what its tarball URL says (`deps.lockfile_mismatch`), or that
+/// has no tarball URL to check (`deps.lockfile_unverified`) is a review: what `npm ci` installs is decided by the
+/// URL and the hash, and only the stage that has the installed tree (`node_modules`) can say what that is. Both
+/// names are matched against the advisories meanwhile (`locked_packages`).
+pub fn lockfile_findings(lockfile: &[u8]) -> Vec<Finding> {
+    let Ok(all) = entries(lockfile) else {
+        return Vec::new();
+    };
+    let (mut lies, mut unverified) = (Vec::new(), Vec::new());
+    for (path, entry) in &all {
+        let entry = view(path, entry);
+        let claimed = entry
+            .claimed_name
+            .as_deref()
+            .zip(entry.claimed_version.map(normalized));
+        match (entry.resolved.and_then(from_resolved), entry.resolved) {
+            (Some((name, version)), _) => {
+                if claimed != Some((name.as_str(), version.as_str())) {
+                    lies.push(format!(
+                        "`{}` says {} {} but its tarball is {name} {version}",
+                        entry.path,
+                        entry.claimed_name.as_deref().unwrap_or("?"),
+                        entry.claimed_version.unwrap_or("?"),
+                    ));
+                }
+            }
+            (None, None) if entry.bundled => {}
+            (None, _) => unverified.push(format!(
+                "`{}` has no tarball URL that can be read back to a name and version",
+                entry.path
+            )),
+        }
+    }
+    let mut out = Vec::new();
+    for (code, messages) in [
+        ("deps.lockfile_mismatch", lies),
+        ("deps.lockfile_unverified", unverified),
+    ] {
+        let total = messages.len();
+        for message in messages.into_iter().take(PER_CODE_LIMIT) {
+            out.push(Finding::new(code, Class::Review, message).at("package-lock.json", None));
+        }
+        if total > PER_CODE_LIMIT {
+            out.push(
+                Finding::new(
+                    code,
+                    Class::Review,
+                    format!("and {} more", total - PER_CODE_LIMIT),
+                )
+                .at("package-lock.json", None),
+            );
+        }
+    }
+    out
 }
 
 /// Findings of layer 5 for the locked packages: `deps.malicious` (block), `deps.vuln_fixable` (review),
@@ -464,5 +579,87 @@ mod tests {
                 .last()
                 .is_some_and(|finding| finding.message == "and 15 more")
         );
+    }
+
+    // ---- Round 2 of the review of PR 7 (finding D) ----
+
+    fn lock_entry(name: &str, claimed: (&str, &str), resolved: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({"lockfileVersion": 3, "packages": {
+            "": {"name": "p"},
+            format!("node_modules/{name}"): {"name": claimed.0, "version": claimed.1, "resolved": resolved}
+        }}))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_tarball_url_gives_the_name_and_version_npm_installs() {
+        let url = |text: &str| format!("https://registry.npmjs.org/{text}");
+        assert_eq!(
+            from_resolved(&url("node-ipc/-/node-ipc-10.1.1.tgz")),
+            Some(("node-ipc".into(), "10.1.1".into()))
+        );
+        assert_eq!(
+            from_resolved(&url("@scope/pkg/-/pkg-1.2.3-beta.1.tgz")),
+            Some(("@scope/pkg".into(), "1.2.3-beta.1".into()))
+        );
+        assert_eq!(
+            from_resolved(&url("@scope%2fpkg/-/pkg-1.0.0.tgz")),
+            Some(("@scope/pkg".into(), "1.0.0".into()))
+        );
+        assert_eq!(
+            from_resolved(&url("a/-/b-1.0.0.tgz")),
+            None,
+            "the file is not the package's"
+        );
+        assert_eq!(from_resolved("https://evil.example/a/-/a-1.0.0.tgz"), None);
+        assert_eq!(from_resolved(&url("a/-/a-1.0.0.zip")), None);
+    }
+
+    #[test]
+    fn a_lockfile_that_lies_about_version_or_name_is_matched_by_its_tarball_and_reviewed() {
+        let mut index = OsvIndex::default();
+        index.add_record(&json!({"id": "MAL-2022-0001", "affected": [{"package": {"ecosystem": "npm", "name": "node-ipc"}, "versions": ["10.1.1"]}]}));
+        let resolved = "https://registry.npmjs.org/node-ipc/-/node-ipc-10.1.1.tgz";
+        // The review's two reproductions: the claimed version is another, the claimed name is another.
+        for (path, claimed) in [
+            ("node-ipc", ("node-ipc", "99.0.0")),
+            ("left-pad", ("left-pad", "1.3.0")),
+            ("node-ipc", ("node-ipc", "10.1.1+build.1")),
+        ] {
+            let lock = lock_entry(path, claimed, resolved);
+            let found = findings(&index, &locked_packages(&lock).unwrap());
+            assert!(
+                found.iter().any(|finding| finding.code == "deps.malicious"),
+                "{claimed:?}: {found:?}"
+            );
+            let lies = lockfile_findings(&lock);
+            // Build metadata alone is not a lie: it is the same version.
+            if claimed.1 == "10.1.1+build.1" {
+                assert!(lies.is_empty(), "{lies:?}");
+            } else {
+                assert!(
+                    lies.iter()
+                        .any(|finding| finding.code == "deps.lockfile_mismatch"
+                            && finding.class == Class::Review),
+                    "{claimed:?}: {lies:?}"
+                );
+            }
+        }
+        // An honest entry says nothing, and an entry with no URL cannot be checked.
+        assert!(
+            lockfile_findings(&lock_entry(
+                "a",
+                ("a", "1.0.0"),
+                "https://registry.npmjs.org/a/-/a-1.0.0.tgz"
+            ))
+            .is_empty()
+        );
+        let bare = serde_json::to_vec(
+            &json!({"lockfileVersion": 3, "packages": {"node_modules/a": {"version": "1.0.0"}}}),
+        )
+        .unwrap();
+        assert_eq!(lockfile_findings(&bare)[0].code, "deps.lockfile_unverified");
+        let bundled = serde_json::to_vec(&json!({"lockfileVersion": 3, "packages": {"node_modules/a": {"version": "1.0.0", "inBundle": true}}})).unwrap();
+        assert!(lockfile_findings(&bundled).is_empty());
     }
 }

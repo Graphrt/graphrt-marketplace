@@ -21,8 +21,11 @@ pub const STUCK_AFTER_SECONDS: u64 = 30 * 60;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reconciled {
-    /// Not scanning (already decided) or no such submission.
+    /// Not scanning (already decided).
     Skipped,
+    /// No such submission, or none this role can read (S3 answers 403 for a key that does not exist): not the same
+    /// as "nothing to do".
+    Missing,
     /// The scan has not finished; nothing changed.
     Waiting,
     Updated(Box<Submission>),
@@ -124,7 +127,7 @@ pub async fn reconcile_submission<S: PublishStore, A: AuditSink>(
     now_unix: u64,
 ) -> Result<Reconciled, ReconcileError> {
     let Some((submission, etag)) = read::<S, Submission>(store, &submission_key(id)).await? else {
-        return Ok(Reconciled::Skipped);
+        return Ok(Reconciled::Missing);
     };
     let provisional_before = submission
         .scan
@@ -181,8 +184,11 @@ pub async fn reconcile_submission<S: PublishStore, A: AuditSink>(
     };
     let mut note = note_for(&summary);
     if late && rejected && status == Status::InReview {
-        note = format!("The scan finished late and found problems, do not merge. {note}");
-        note.truncate(500);
+        // In front of what the reviewer wrote, which stays.
+        let earlier = submission.note.as_deref().unwrap_or_default();
+        note =
+            format!("The scan finished late and found problems, do not merge. {note} | {earlier}");
+        note = note.chars().take(500).collect();
     }
     let decided = Submission {
         status,
@@ -281,7 +287,7 @@ async fn real_record<S: PublishStore>(
 pub const SWEEP_KEY: &str = "publish/sweep/open.json";
 /// A provisional decision is watched this long for a late record.
 const PROVISIONAL_WATCH_SECONDS: u64 = 24 * 3600;
-const SWEEP_ATTEMPTS: usize = 6;
+const SWEEP_ATTEMPTS: usize = 40;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SweepIndex {
@@ -293,30 +299,75 @@ pub struct SweepEntry {
     pub id: String,
     /// Unix seconds when it was queued for the scan.
     pub since: u64,
+    /// Unix seconds of the last sweep that looked at it: the sweep takes the least recently looked at first, so
+    /// work it could not finish in one invocation continues in the next.
+    #[serde(default)]
+    pub checked_at: u64,
 }
 
+/// S3 without `ListBucket` answers 403 for a key that does not exist, so "no list" and "a list this role may not
+/// read" look the same. The list is therefore created when it is missing, and a list that exists but cannot be
+/// read is an error: the sweep fails loudly (a Lambda error, the alarm) instead of finding nothing to do.
+async fn read_index<S: PublishStore>(store: &S) -> Result<(SweepIndex, String), ReconcileError> {
+    if let Some((index, etag)) = read::<S, SweepIndex>(store, SWEEP_KEY).await? {
+        return Ok((index, etag));
+    }
+    let empty = serde_json::to_vec(&SweepIndex::default())
+        .map_err(|failure| ReconcileError::Storage(failure.to_string()))?;
+    match store.put(SWEEP_KEY, empty, WriteCondition::Absent).await {
+        Ok(()) => match read::<S, SweepIndex>(store, SWEEP_KEY).await? {
+            Some(found) => Ok(found),
+            None => Err(ReconcileError::Storage(format!(
+                "{SWEEP_KEY} was created but cannot be read (access denied?)"
+            ))),
+        },
+        // Somebody created it a moment ago (readable now), or it exists and this role may not read it.
+        Err(WriteError::Conflict { .. }) => {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            read::<S, SweepIndex>(store, SWEEP_KEY)
+                .await?
+                .ok_or_else(|| {
+                    ReconcileError::Storage(format!(
+                        "{SWEEP_KEY} exists but cannot be read (access denied?)"
+                    ))
+                })
+        }
+        Err(failure) => Err(ReconcileError::Storage(failure.to_string())),
+    }
+}
+
+/// Changes the list under its ETag and tries again when somebody else wrote in between, a few dozen times with a
+/// short random pause, so entries added at the same moment are not lost.
 async fn edit_index<S: PublishStore>(
     store: &S,
     change: impl Fn(&mut SweepIndex),
 ) -> Result<(), ReconcileError> {
-    for _ in 0..SWEEP_ATTEMPTS {
-        let (mut index, condition) = match read::<S, SweepIndex>(store, SWEEP_KEY).await? {
-            Some((index, etag)) => (index, WriteCondition::Matches(etag)),
-            None => (SweepIndex::default(), WriteCondition::Absent),
-        };
+    for attempt in 0..SWEEP_ATTEMPTS {
+        let (mut index, etag) = read_index(store).await?;
         change(&mut index);
         let bytes = serde_json::to_vec(&index)
             .map_err(|failure| ReconcileError::Storage(failure.to_string()))?;
-        match store.put(SWEEP_KEY, bytes, condition).await {
+        match store
+            .put(SWEEP_KEY, bytes, WriteCondition::Matches(etag))
+            .await
+        {
             Ok(()) => return Ok(()),
-            Err(WriteError::Conflict { .. }) => {}
+            Err(WriteError::Conflict { .. }) => {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.subsec_nanos())
+                    .unwrap_or(0);
+                let millis = u64::from(nanos % 40) + 2 + (attempt as u64).min(20);
+                tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+            }
             Err(failure) => return Err(ReconcileError::Storage(failure.to_string())),
         }
     }
     Err(ReconcileError::Conflict)
 }
 
-/// Puts a submission on the list (when it is queued for the scan).
+/// Puts a submission on the list (when it is queued for the scan). It fails when the list cannot be written, and
+/// then the submission is not queued: a submission that is `scanning` is always on the list.
 pub async fn watch<S: PublishStore>(
     store: &S,
     id: &str,
@@ -327,6 +378,7 @@ pub async fn watch<S: PublishStore>(
             index.entries.push(SweepEntry {
                 id: id.to_owned(),
                 since: now_unix,
+                checked_at: 0,
             });
         }
     })
@@ -339,11 +391,23 @@ pub struct SweepReport {
     pub decided: usize,
     pub kept: usize,
     pub dropped: usize,
+    /// Entries left for the next invocation (the time budget ran out).
+    pub remaining: usize,
     pub errors: Vec<String>,
 }
 
+/// Entries handled between two writes of the list, and the time one invocation spends before it stops and leaves
+/// the rest to the next (the function's timeout is 120 seconds).
+const SWEEP_BATCH: usize = 20;
+pub const SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(80);
+/// A submission that does not exist any more after this long is dropped from the list.
+const MISSING_DROP_SECONDS: u64 = 30 * 24 * 3600;
+
 /// The scheduled run: every submission on the list is reconciled, so one whose scanner died, whose message went to
-/// the dead letter queue or whose result came late reaches a decision without anybody asking about it.
+/// the dead letter queue or whose result came late reaches a decision without anybody asking about it. Progress is
+/// written after every batch, the least recently looked at entries go first, and the run stops when its time is
+/// used, so a long list is worked off over several invocations. Any storage error is returned in the report and
+/// makes the invocation fail.
 pub async fn sweep<S: PublishStore, A: AuditSink>(
     store: &S,
     audit: &A,
@@ -351,41 +415,82 @@ pub async fn sweep<S: PublishStore, A: AuditSink>(
     thresholds: &Thresholds,
     now_unix: u64,
 ) -> Result<SweepReport, ReconcileError> {
+    sweep_within(store, audit, snapshot, thresholds, now_unix, SWEEP_BUDGET).await
+}
+
+pub async fn sweep_within<S: PublishStore, A: AuditSink>(
+    store: &S,
+    audit: &A,
+    snapshot: Option<&Snapshot>,
+    thresholds: &Thresholds,
+    now_unix: u64,
+    budget: std::time::Duration,
+) -> Result<SweepReport, ReconcileError> {
+    let started = std::time::Instant::now();
     let mut report = SweepReport::default();
-    let Some((index, _)) = read::<S, SweepIndex>(store, SWEEP_KEY).await? else {
-        return Ok(report);
-    };
-    let mut done = Vec::new();
-    for entry in &index.entries {
-        report.checked += 1;
-        let age = now_unix.saturating_sub(entry.since);
-        match reconcile_submission(store, audit, snapshot, thresholds, &entry.id, now_unix).await {
-            Ok(Reconciled::Updated(submission)) => {
-                report.decided += 1;
-                let provisional = submission
-                    .scan
-                    .as_ref()
-                    .is_some_and(|scan| scan.provisional);
-                if !provisional || age > PROVISIONAL_WATCH_SECONDS {
-                    done.push(entry.id.clone());
+    let (index, _) = read_index(store).await?;
+    let mut entries = index.entries;
+    entries.sort_by_key(|entry| (entry.checked_at, entry.since));
+    let total = entries.len();
+    for batch in entries.chunks(SWEEP_BATCH) {
+        if started.elapsed() >= budget {
+            break;
+        }
+        let (mut done, mut looked_at) = (Vec::new(), Vec::new());
+        for entry in batch {
+            report.checked += 1;
+            let age = now_unix.saturating_sub(entry.since);
+            let outcome =
+                reconcile_submission(store, audit, snapshot, thresholds, &entry.id, now_unix).await;
+            match outcome {
+                Ok(Reconciled::Updated(submission)) => {
+                    report.decided += 1;
+                    let provisional = submission
+                        .scan
+                        .as_ref()
+                        .is_some_and(|scan| scan.provisional);
+                    if !provisional || age > PROVISIONAL_WATCH_SECONDS {
+                        done.push(entry.id.clone());
+                    } else {
+                        looked_at.push(entry.id.clone());
+                    }
+                }
+                Ok(Reconciled::Waiting) if age > PROVISIONAL_WATCH_SECONDS => {
+                    done.push(entry.id.clone())
+                }
+                Ok(Reconciled::Waiting) => looked_at.push(entry.id.clone()),
+                Ok(Reconciled::Skipped) => done.push(entry.id.clone()),
+                // The submission is on the list but cannot be read: not "nothing to do". It stays, and the
+                // invocation fails, until it can be read (or is a month old).
+                Ok(Reconciled::Missing) => {
+                    report
+                        .errors
+                        .push(format!("{}: the submission cannot be read", entry.id));
+                    if age > MISSING_DROP_SECONDS {
+                        done.push(entry.id.clone());
+                    } else {
+                        looked_at.push(entry.id.clone());
+                    }
+                }
+                Err(failure) => {
+                    report.errors.push(format!("{}: {failure}", entry.id));
+                    looked_at.push(entry.id.clone());
                 }
             }
-            Ok(Reconciled::Waiting) if age > PROVISIONAL_WATCH_SECONDS => {
-                done.push(entry.id.clone())
-            }
-            Ok(Reconciled::Waiting) => {}
-            Ok(Reconciled::Skipped) => done.push(entry.id.clone()),
-            Err(failure) => report.errors.push(format!("{}: {failure}", entry.id)),
         }
-    }
-    report.dropped = done.len();
-    report.kept = report.checked - done.len();
-    if !done.is_empty() {
+        report.dropped += done.len();
         edit_index(store, |index| {
-            index.entries.retain(|entry| !done.contains(&entry.id))
+            index.entries.retain(|entry| !done.contains(&entry.id));
+            for entry in &mut index.entries {
+                if looked_at.contains(&entry.id) {
+                    entry.checked_at = now_unix;
+                }
+            }
         })
         .await?;
     }
+    report.remaining = total.saturating_sub(report.checked);
+    report.kept = report.checked.saturating_sub(report.dropped);
     Ok(report)
 }
 
@@ -426,7 +531,22 @@ pub async fn handle_event<S: PublishStore, A: AuditSink>(
                     tracing::warn!(?key, "not a scan pointer; ignored");
                     continue;
                 };
-                match reconcile_submission(store, audit, snapshot, thresholds, id, now_unix).await {
+                // Somebody else decided at the same moment (the sweep, a publisher's read): look again.
+                let mut outcome =
+                    reconcile_submission(store, audit, snapshot, thresholds, id, now_unix).await;
+                for _ in 0..3 {
+                    if !matches!(outcome, Err(ReconcileError::Conflict)) {
+                        break;
+                    }
+                    outcome =
+                        reconcile_submission(store, audit, snapshot, thresholds, id, now_unix)
+                            .await;
+                }
+                match outcome {
+                    // A scan pointer without a submission this role can read is not "nothing to do".
+                    Ok(Reconciled::Missing) => {
+                        failures.push(format!("{id}: the submission cannot be read"))
+                    }
                     Ok(done) => {
                         tracing::info!(submission = id, result = ?std::mem::discriminant(&done), "reconciled")
                     }
@@ -477,6 +597,7 @@ mod tests {
             review_url: None,
             note: None,
             upload_key: Some(upload_key("20261207-abc")),
+            requeued_at: None,
             scan: None,
         }
     }
@@ -632,7 +753,7 @@ mod tests {
         let (store, audit) = setup(Status::Pending, Some(record(Vec::new())));
         assert_eq!(run(&store, &audit, NOW).await.unwrap(), Reconciled::Skipped);
         let other = SharedMemoryStore::default();
-        assert_eq!(run(&other, &audit, NOW).await.unwrap(), Reconciled::Skipped);
+        assert_eq!(run(&other, &audit, NOW).await.unwrap(), Reconciled::Missing);
         // A pointer to a record of other bytes is not believed.
         let (store, audit) = setup(Status::Scanning, Some(record(Vec::new())));
         let mut wrong = record(Vec::new());
@@ -887,7 +1008,8 @@ mod tests {
         assert_eq!(stored(&store).status, Status::Rejected);
         assert!(index(&store).entries.is_empty());
 
-        // An entry whose submission is gone or decided is dropped, and a provisional one stops being watched.
+        // An entry whose submission cannot be read is an error, not "nothing to do": it stays and the invocation
+        // fails, until the submission can be read or the entry is a month old.
         watch(&store, "no-such", NOW).await.unwrap();
         let report = sweep(
             &store,
@@ -895,6 +1017,21 @@ mod tests {
             None,
             &Thresholds::default(),
             NOW + 3 * STUCK_AFTER_SECONDS,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.dropped, 0);
+        assert!(
+            report.errors.iter().any(|error| error.contains("no-such")),
+            "{report:?}"
+        );
+        assert_eq!(index(&store).entries.len(), 1);
+        let report = sweep(
+            &store,
+            &audit,
+            None,
+            &Thresholds::default(),
+            NOW + MISSING_DROP_SECONDS + 60,
         )
         .await
         .unwrap();
@@ -1089,5 +1226,280 @@ mod tests {
             submission_id("v1/", "publish/scans/by-submission/abc.json"),
             None
         );
+    }
+
+    // ---- Regression tests of the second review of PR 7 (review-pr7-security-round2.md) ----
+
+    /// What the reconcile role saw before it was given `publish/sweep/open.json`: S3 without `ListBucket` answers
+    /// 403 for a key it may not read, which the store reports as "nothing there"; writing is refused too.
+    struct DeniedList {
+        store: SharedMemoryStore,
+        exists: bool,
+        may_write: bool,
+    }
+
+    impl PublishStore for DeniedList {
+        async fn get_tagged(
+            &self,
+            key: &str,
+        ) -> Result<Option<(Vec<u8>, String)>, crate::store::StoreError> {
+            if key == SWEEP_KEY {
+                return Ok(None);
+            }
+            self.store.get_tagged(key).await
+        }
+        async fn put(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+            condition: WriteCondition,
+        ) -> Result<(), WriteError> {
+            if key == SWEEP_KEY {
+                return if self.may_write && !self.exists {
+                    self.store.put(key, bytes, condition).await
+                } else if self.exists {
+                    Err(WriteError::Conflict {
+                        key: key.to_owned(),
+                    })
+                } else {
+                    Err(WriteError::Failed {
+                        key: key.to_owned(),
+                        message: "AccessDenied".to_owned(),
+                    })
+                };
+            }
+            self.store.put(key, bytes, condition).await
+        }
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<Option<crate::store::ObjectInfo>, crate::store::StoreError> {
+            self.store.head(key).await
+        }
+        async fn copy(&self, from: &str, to: &str) -> Result<bool, crate::store::StoreError> {
+            self.store.copy(from, to).await
+        }
+        async fn presign_put(
+            &self,
+            key: &str,
+            size: u64,
+            sha: &str,
+            expires: std::time::Duration,
+        ) -> Result<String, crate::store::StoreError> {
+            self.store.presign_put(key, size, sha, expires).await
+        }
+    }
+
+    #[tokio::test]
+    async fn finding_a_a_list_that_cannot_be_read_fails_the_sweep_loudly() {
+        let (inner, audit) = setup(Status::Scanning, None);
+        let thresholds = Thresholds::default();
+        let schedule = serde_json::json!({"source": "aws.events"});
+        // The list exists (the API wrote it) but this role may not read it.
+        let denied = DeniedList {
+            store: inner.clone(),
+            exists: true,
+            may_write: false,
+        };
+        let result = sweep(&denied, &audit, None, &thresholds, NOW).await;
+        assert!(
+            matches!(&result, Err(ReconcileError::Storage(why)) if why.contains("cannot be read")),
+            "{result:?}"
+        );
+        let outcome = handle_event(&denied, &audit, None, &thresholds, "v1/", &schedule, NOW).await;
+        assert!(
+            outcome.is_err(),
+            "the invocation fails, so the Lambda error and its alarm fire"
+        );
+        // Nothing may be written and nothing is there: also an error, not "an empty list".
+        let denied = DeniedList {
+            store: inner.clone(),
+            exists: false,
+            may_write: false,
+        };
+        assert!(
+            sweep(&denied, &audit, None, &thresholds, NOW)
+                .await
+                .is_err()
+        );
+        // A list that is really missing is created, and that is a normal first run.
+        let fresh = SharedMemoryStore::default();
+        let report = sweep(&fresh, &audit, None, &thresholds, NOW).await.unwrap();
+        assert_eq!(report, SweepReport::default());
+        assert!(fresh.read(SWEEP_KEY).is_some());
+    }
+
+    #[tokio::test]
+    async fn finding_a_a_scan_pointer_for_a_submission_that_cannot_be_read_is_an_error() {
+        let store = SharedMemoryStore::default();
+        let audit = MemoryAudit::default();
+        let event = serde_json::json!({"Records": [{"s3": {"object": {"key": "v1/publish/scans/by-submission/20261207-abc.json"}}}]});
+        let outcome = handle_event(
+            &store,
+            &audit,
+            None,
+            &Thresholds::default(),
+            "v1/",
+            &event,
+            NOW,
+        )
+        .await;
+        assert!(outcome.is_err_and(|why| why.contains("cannot be read")));
+    }
+
+    /// A store that takes a moment for every operation, as S3 does, so that concurrent callers really interleave.
+    #[derive(Clone)]
+    struct Slow {
+        store: SharedMemoryStore,
+        delay: std::time::Duration,
+    }
+
+    impl PublishStore for Slow {
+        async fn get_tagged(
+            &self,
+            key: &str,
+        ) -> Result<Option<(Vec<u8>, String)>, crate::store::StoreError> {
+            tokio::time::sleep(self.delay).await;
+            self.store.get_tagged(key).await
+        }
+        async fn put(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+            condition: WriteCondition,
+        ) -> Result<(), WriteError> {
+            tokio::time::sleep(self.delay).await;
+            self.store.put(key, bytes, condition).await
+        }
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<Option<crate::store::ObjectInfo>, crate::store::StoreError> {
+            self.store.head(key).await
+        }
+        async fn copy(&self, from: &str, to: &str) -> Result<bool, crate::store::StoreError> {
+            self.store.copy(from, to).await
+        }
+        async fn presign_put(
+            &self,
+            key: &str,
+            size: u64,
+            sha: &str,
+            expires: std::time::Duration,
+        ) -> Result<String, crate::store::StoreError> {
+            self.store.presign_put(key, size, sha, expires).await
+        }
+    }
+
+    #[tokio::test]
+    async fn finding_e_fifty_submissions_queued_at_once_are_all_on_the_list() {
+        let slow = Slow {
+            store: SharedMemoryStore::default(),
+            delay: std::time::Duration::from_millis(3),
+        };
+        let results = futures::future::join_all((0..50).map(|number| {
+            let slow = slow.clone();
+            async move { watch(&slow, &format!("sub-{number}"), NOW).await }
+        }))
+        .await;
+        let ok = results.iter().filter(|result| result.is_ok()).count();
+        let index: SweepIndex =
+            serde_json::from_slice(&slow.store.read(SWEEP_KEY).unwrap()).unwrap();
+        // Whoever was told "listed" is listed. (The review lost 44 of 50 with six tries and no pause.)
+        assert_eq!(index.entries.len(), ok, "no entry is lost");
+        assert_eq!(ok, 50, "{} of 50 gave up", 50 - ok);
+    }
+
+    #[tokio::test]
+    async fn finding_e_the_sweep_stops_at_its_budget_and_the_next_one_carries_on() {
+        let slow = Slow {
+            store: SharedMemoryStore::default(),
+            delay: std::time::Duration::from_millis(2),
+        };
+        // 60 submissions waiting for a scan that has not been long enough to be given up on.
+        for number in 0..60 {
+            let id = format!("sub-{number:03}");
+            let mut submission = submission(Status::Scanning);
+            submission.id = id.clone();
+            slow.store.insert(
+                &submission_key(&id),
+                serde_json::to_vec(&submission).unwrap(),
+            );
+            watch(&slow.store, &id, NOW).await.unwrap();
+        }
+        let audit = MemoryAudit::default();
+        let thresholds = Thresholds::default();
+        let first = sweep_within(
+            &slow,
+            &audit,
+            None,
+            &thresholds,
+            NOW + 60,
+            std::time::Duration::from_millis(150),
+        )
+        .await
+        .unwrap();
+        assert!(
+            first.checked > 0 && first.checked < 60,
+            "it stopped at its budget: {first:?}"
+        );
+        assert_eq!(first.remaining, 60 - first.checked);
+        let index: SweepIndex =
+            serde_json::from_slice(&slow.store.read(SWEEP_KEY).unwrap()).unwrap();
+        assert_eq!(index.entries.len(), 60, "nothing lost");
+        let looked_at = index
+            .entries
+            .iter()
+            .filter(|entry| entry.checked_at == NOW + 60)
+            .count();
+        assert_eq!(
+            looked_at, first.checked,
+            "progress is written, not kept for the end"
+        );
+        // The next invocation starts with the ones nobody looked at.
+        let second = sweep_within(
+            &slow,
+            &audit,
+            None,
+            &Thresholds::default(),
+            NOW + 120,
+            std::time::Duration::from_millis(150),
+        )
+        .await
+        .unwrap();
+        let index: SweepIndex =
+            serde_json::from_slice(&slow.store.read(SWEEP_KEY).unwrap()).unwrap();
+        let untouched = index
+            .entries
+            .iter()
+            .filter(|entry| entry.checked_at == 0)
+            .count();
+        assert!(
+            untouched < 60 - first.checked || first.checked + second.checked >= 60,
+            "the second run took new entries: {first:?} {second:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn finding_g_a_conflict_on_an_event_is_tried_again() {
+        // The sweep and the event decide the same submission: the one that loses looks again and finds it decided.
+        let (store, audit) = setup(Status::Scanning, Some(blocked()));
+        let racing = SubmissionRace {
+            store: store.clone(),
+        };
+        let event = serde_json::json!({"Records": [{"s3": {"object": {"key": "v1/publish/scans/by-submission/20261207-abc.json"}}}]});
+        // Every try conflicts here, so the event fails (and is retried by the platform) without losing anything.
+        let outcome = handle_event(
+            &racing,
+            &audit,
+            None,
+            &Thresholds::default(),
+            "v1/",
+            &event,
+            NOW,
+        )
+        .await;
+        assert!(outcome.is_err());
+        assert_eq!(stored(&store).status, Status::Scanning);
     }
 }

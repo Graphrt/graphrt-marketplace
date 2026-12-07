@@ -371,6 +371,11 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
         if let Some(package_json) = find("package.json") {
             findings.extend(typosquat::findings(package_json));
         }
+        // What a lockfile claims is not what `npm ci` installs: an entry that disagrees with its tarball URL is a
+        // review here, and the installed tree decides it where there is one.
+        if let Some(lockfile) = find("package-lock.json") {
+            findings.extend(osv::lockfile_findings(lockfile));
+        }
         layers.osv = match find("package-lock.json").map(osv::locked_packages) {
             None => true,
             Some(Err(why)) => {
@@ -674,6 +679,7 @@ mod tests {
             bytes: compressed.len() as u64,
             version: None,
             count: None,
+            malicious: None,
             fetched_at: fetched_at.clone(),
         }];
         store.insert("scan-feeds/osv/test-npm.json.gz", compressed);
@@ -685,6 +691,7 @@ mod tests {
                 bytes: 0,
                 version: Some("1".to_owned()),
                 count: None,
+                malicious: None,
                 fetched_at: fetched_at.clone(),
             });
         }
@@ -1575,6 +1582,7 @@ mod tests {
                     bytes: 1,
                     version: None,
                     count: None,
+                    malicious: None,
                     fetched_at: crate::clock::iso_from_unix(at),
                 })
                 .collect(),
@@ -1619,5 +1627,67 @@ mod tests {
         .await;
         assert!(!record.layers.osv, "{:?}", record.failure);
         assert_ne!(record.verdict(), Verdict::Clean);
+    }
+
+    // ---- Round 2 of the review of PR 7 ----
+
+    #[tokio::test]
+    async fn finding_d_a_lockfile_that_lies_is_never_clean() {
+        let store = fresh_store();
+        let integrity = format!("sha512-{}", "A".repeat(86));
+        let tarball = "https://registry.npmjs.org/node-ipc/-/node-ipc-10.1.1.tgz";
+        let lock = |path: &str, version: &str| {
+            serde_json::json!({"lockfileVersion": 3, "packages": {
+                "": {"name": "p", "version": "1.0.0"},
+                format!("node_modules/{path}"): {"version": version, "resolved": tarball, "integrity": integrity}
+            }})
+            .to_string()
+        };
+        for (id, path, version) in [
+            ("lie-version", "node-ipc", "99.0.0"),
+            ("lie-name", "left-pad", "1.3.0"),
+            ("lie-build", "node-ipc", "10.1.1+build.1"),
+        ] {
+            let package = format!(
+                r#"{{"name":"liar","version":"1.0.0","dependencies":{{"{path}":"{version}"}}}}"#
+            );
+            let archive = plugin_archive(
+                "liar",
+                &[
+                    ("package.json", &package),
+                    ("package-lock.json", &lock(path, version)),
+                ],
+            );
+            let record = run(&store, id, &archive, None).await;
+            assert_eq!(
+                record.verdict(),
+                Verdict::Reject,
+                "{id}: {:?}",
+                record.report.findings
+            );
+            assert!(
+                codes(&record).contains(&"deps.malicious".to_owned()),
+                "{id}"
+            );
+        }
+        // Without a known advisory the lie alone sends it to a human.
+        let archive = plugin_archive(
+            "liar",
+            &[
+                ("package.json", r#"{"name":"liar","version":"1.0.0","dependencies":{"left-pad":"1.3.0"}}"#),
+                ("package-lock.json", &serde_json::json!({"lockfileVersion": 3, "packages": {
+                    "": {"name": "p", "version": "1.0.0"},
+                    "node_modules/left-pad": {"version": "1.3.0", "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz", "integrity": integrity}
+                }}).to_string()),
+            ],
+        );
+        let record = run(&store, "lie-quiet", &archive, None).await;
+        assert_eq!(
+            record.verdict(),
+            Verdict::Review,
+            "{:?}",
+            record.report.findings
+        );
+        assert!(codes(&record).contains(&"deps.lockfile_mismatch".to_owned()));
     }
 }

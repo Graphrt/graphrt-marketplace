@@ -17,7 +17,8 @@ POST .../complete                       size and sha256 checked; status scanning
 SQS -> scanner (container, VPC without internet, role graphrt-marketplace-scanner)
         reads  publish/uploads/<id>.tar.gz, scan-feeds/*, blobs/tarballs/<baseline>.tar.gz
         writes publish/scans/<sha256>.json          once per sha256 (If-None-Match: *), or
-               publish/scans/incomplete/<id>.json   when a layer could not run or a feed was stale
+               publish/scans/submissions/<id>.json   when it cannot be the shared one: a layer could not run, a feed was stale,
+               or one exists for another baseline or is older than 12 hours
                publish/scans/by-submission/<id>.json   pointer {submission, sha256, record_key}
 S3 event on the pointer -> reconcile (API role) -> submission becomes rejected | pending, note and scan on it,
         audit events appended; the same code runs when a publisher reads a submission that is still scanning
@@ -109,6 +110,33 @@ An independent review (findings 1 to 14) changed these points; each has a regres
   the pushed image, that feeds is not, and that the deployed template carries the two bucket policy statements. The
   deploy role cannot invoke functions or read data, so the end to end test is the live test after the deploy.
 
+## Round 2 of the review
+
+Regression tests named `finding_a_...` to `finding_g_...` and `round2_...`:
+
+- **A** the sweep never treats "cannot read" as "nothing to do". S3 answers 403 for a key it will not show, which the
+  store reports as missing, so the list is created when it is missing (`If-None-Match`) and a list that exists but
+  cannot be read fails the invocation (Lambda error, `reconcile-failed` alarm). A scan pointer or a listed
+  submission that cannot be read is an error too.
+- **B** every alarm has `AlarmActions: [!ImportValue graphrt-marketplace-alarm-topic-arn]`; `tests/template.rs`
+  checks every `AWS::CloudWatch::Alarm` of the template, not a list of names. The email subscription of the topic
+  must be confirmed by a person.
+- **D** a lockfile entry is matched under what it says and under what its tarball URL says it is (that decides what
+  `npm ci` installs); a disagreement, or an entry without a URL, is a `review` (`deps.lockfile_mismatch`,
+  `deps.lockfile_unverified`); `+build` metadata is ignored. Comparing with the installed `node_modules` needs the
+  built tree stage (design layer 8, not in this PR), which closes it for auto publishing.
+- **E** the sweep list is written under its ETag with up to 40 tries and a pause, so 50 submissions queued at once are
+  all listed; `complete` puts the submission on the list before the queue, and when it cannot, the submission goes
+  back to `uploading` (a submission that is `scanning` is always listed). A sweep stops at 80 seconds, writes
+  progress after every 20 entries and takes the least recently looked at first.
+- **F** the dump must have `MAL-*` reports (at least 150,000, may shrink 5 percent), four canaries (all but one),
+  a `Last-Modified` no older than 7 days; the scanner's version includes the digest of the YARA rules.
+- **G** asking `complete` again no longer moves `updated_at` (`requeued_at`), a late `block` keeps the reviewer's note,
+  and a conflict of two deciders is tried again.
+
+Not done: `scan-feeds/` has no lifecycle (the manifest names objects that may be old, so expiry needs a copy
+step); `apt` packages are not pinned; ClamAV databases are still accepted one by one.
+
 ## Failure behaviour
 
 - A message that cannot be scanned (S3 error) is retried (visibility 15 minutes); on the third receive the scanner stores a failed record
@@ -116,7 +144,7 @@ An independent review (findings 1 to 14) changed these points; each has a regres
   that does not parse is dropped.
 - A submission still `scanning` after 30 minutes with no record is made a review by the next read or reconcile.
 - The dead letter queue, the feeds function and the reconcile function have alarms.
-- An incomplete record is kept for its submission (`publish/scans/incomplete/<id>.json`), not under the sha256, so a
+- A record that is not stable is kept for its submission (`publish/scans/submissions/<id>.json`), not under the sha256, so a
   scan that failed once does not stand for those bytes forever.
 
 ## Operating

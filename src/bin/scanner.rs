@@ -23,6 +23,14 @@ use sha2::{Digest, Sha256};
 
 const SCANNER_VERSION: &str = concat!("graphrt-marketplace-scanner/", env!("CARGO_PKG_VERSION"));
 
+/// The version recorded with a scan: the crate and the digest of the YARA rules.
+fn scanner_version() -> String {
+    format!(
+        "{SCANNER_VERSION}+rules.{}",
+        graphrt_marketplace::scan::engine::yara::rules_digest()
+    )
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     tracing_subscriber::fmt()
@@ -56,7 +64,7 @@ async fn main() -> Result<(), Error> {
         malware,
         YaraEngine::new()?,
         PathBuf::from("/tmp"),
-        SCANNER_VERSION.to_owned(),
+        scanner_version(),
     ));
     lambda_runtime::run(service_fn(move |event: LambdaEvent<SqsEvent>| {
         let pipeline = Arc::clone(&pipeline);
@@ -115,6 +123,7 @@ async fn local(arguments: &[String]) -> Result<(), Error> {
             bytes: data.len() as u64,
             version: None,
             count: None,
+            malicious: None,
             fetched_at: now.clone(),
         });
         store.insert(&key, data);
@@ -127,6 +136,7 @@ async fn local(arguments: &[String]) -> Result<(), Error> {
         bytes: compressed.len() as u64,
         version: None,
         count: None,
+        malicious: None,
         fetched_at: now.clone(),
     });
     store.insert(osv_key, compressed);
@@ -148,7 +158,7 @@ async fn local(arguments: &[String]) -> Result<(), Error> {
         },
         YaraEngine::new()?,
         std::env::temp_dir(),
-        SCANNER_VERSION.to_owned(),
+        scanner_version(),
     );
     let started = std::time::Instant::now();
     let message = ScanMessage {

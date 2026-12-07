@@ -144,6 +144,9 @@ pub struct Submission {
     /// their archive is at `publish/submissions/<id>.tar.gz`.
     #[serde(default)]
     pub upload_key: Option<String>,
+    /// When it was queued for the scan again (asking `complete` again), apart from `updated_at`.
+    #[serde(default)]
+    pub requeued_at: Option<String>,
     /// What the scan found and decided (shadow mode), once it ran.
     #[serde(default)]
     pub scan: Option<ScanSummary>,
@@ -654,6 +657,7 @@ async fn create_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
         review_url: None,
         note: None,
         upload_key: Some(upload_key(&new_id)),
+        requeued_at: None,
         scan: None,
     };
     context
@@ -823,8 +827,20 @@ async fn complete_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
         Status::Uploading => {}
         // Asked again while the scan has not started: the queue message may have been lost, send it again.
         Status::Scanning => {
-            let waited =
-                now_unix().saturating_sub(unix_from_iso(&submission.updated_at).unwrap_or(0));
+            // The last time it was queued: the first time is `updated_at`, which the 30 minute rule of the sweep
+            // also uses, and which asking again does not move.
+            let queued_at = [
+                &submission.updated_at,
+                submission
+                    .requeued_at
+                    .as_ref()
+                    .unwrap_or(&submission.updated_at),
+            ]
+            .iter()
+            .filter_map(|text| unix_from_iso(text))
+            .max()
+            .unwrap_or(0);
+            let waited = now_unix().saturating_sub(queued_at);
             if waited < REQUEUE_AFTER_SECONDS {
                 return Ok(ok(
                     200,
@@ -832,7 +848,7 @@ async fn complete_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
                 ));
             }
             let requeued = Submission {
-                updated_at: now_iso(),
+                requeued_at: Some(now_iso()),
                 ..submission
             };
             context
@@ -905,7 +921,20 @@ async fn complete_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
         )
         .await
         .map_err(write_failed)?;
-    if let Err(failure) = enqueue(context, snapshot, &queued).await {
+    // First on the sweep list, then on the queue: a submission that is `scanning` is always on the list, because
+    // when the list cannot be written the submission goes back to `uploading` and the publisher is told to ask
+    // again.
+    let listed = crate::reconcile::watch(&context.store, &queued.id, now_unix())
+        .await
+        .map_err(|failure| {
+            tracing::error!(%failure, submission = %queued.id, "could not add the submission to the sweep list");
+            error(503, "the scan list is busy; ask again in a minute")
+        });
+    let queued_for_scan = match listed {
+        Ok(()) => enqueue(context, snapshot, &queued).await,
+        Err(failure) => Err(failure),
+    };
+    if let Err(failure) = queued_for_scan {
         // Back to `uploading`, so that asking again goes through the whole step instead of waiting for the
         // requeue interval of a message that was never sent.
         if let Ok(Some((_, etag))) =
@@ -926,11 +955,6 @@ async fn complete_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
                 .await;
         }
         return Err(failure);
-    }
-    // The sweeper finds a submission whose scan never arrives through this list (best effort: the next read of the
-    // submission and the 30 minute rule still apply without it).
-    if let Err(failure) = crate::reconcile::watch(&context.store, &queued.id, now_unix()).await {
-        tracing::error!(%failure, submission = %queued.id, "could not add the submission to the sweep list");
     }
     let mut event = AuditEvent::new("submission.queued", "api");
     event.account_id = Some(queued.account_id.clone());
@@ -1698,5 +1722,90 @@ mod tests {
             201,
             "abandoned uploads are not open any more"
         );
+    }
+
+    #[tokio::test]
+    async fn round2_a_sweep_list_that_cannot_be_written_means_the_submission_is_not_queued() {
+        let context = context();
+        // The list is there but is not a list this code can read: watching fails.
+        context
+            .store
+            .insert(crate::reconcile::SWEEP_KEY, b"not json".to_vec());
+        let (id, _) = submit_and_complete(&context, "acme-crm", "1.0.0").await;
+        let (status, _) = call(
+            &context,
+            "POST",
+            &complete_path(&id),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, 503);
+        assert!(
+            context.queue.sent().is_empty(),
+            "nothing is queued for a submission nobody would sweep"
+        );
+        let (_, body) = call(
+            &context,
+            "GET",
+            &format!("/v1/publish/submissions/{id}"),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(
+            body["status"], "uploading",
+            "so asking again goes through the whole step"
+        );
+        // Once the list works the same ask succeeds.
+        context.store.insert(
+            crate::reconcile::SWEEP_KEY,
+            serde_json::to_vec(&crate::reconcile::SweepIndex::default()).unwrap(),
+        );
+        let (status, body) = call(
+            &context,
+            "POST",
+            &complete_path(&id),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        assert_eq!((status, body["status"].as_str()), (200, Some("scanning")));
+        assert_eq!(context.queue.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn round2_asking_again_does_not_move_the_time_the_sweep_counts_from() {
+        let context = context();
+        let (id, _) = submit_and_complete(&context, "acme-crm", "1.0.0").await;
+        call(
+            &context,
+            "POST",
+            &complete_path(&id),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        let key = submission_key(&id);
+        let read =
+            || serde_json::from_slice::<Submission>(&context.store.read(&key).unwrap()).unwrap();
+        let queued = read().updated_at;
+        backdate(&context, &id, REQUEUE_AFTER_SECONDS + 5);
+        let old = read().updated_at;
+        call(
+            &context,
+            "POST",
+            &complete_path(&id),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        let after = read();
+        assert_eq!(
+            after.updated_at, old,
+            "the 30 minute rule of the sweep counts from the first queueing"
+        );
+        assert!(after.requeued_at.is_some());
+        let _ = queued;
     }
 }
