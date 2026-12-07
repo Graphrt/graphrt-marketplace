@@ -395,7 +395,9 @@ mod tests {
     #[test]
     #[ignore = "needs the real OSV dump (OSV_NPM_ZIP)"]
     fn real_dump_to_index() {
-        let Ok(path) = std::env::var("OSV_NPM_ZIP") else { return };
+        let Ok(path) = std::env::var("OSV_NPM_ZIP") else {
+            return;
+        };
         let started = std::time::Instant::now();
         let index = build_index(Path::new(&path)).unwrap();
         let json = serde_json::to_vec(&index).unwrap();
