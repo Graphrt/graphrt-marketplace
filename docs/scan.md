@@ -84,3 +84,20 @@ are computed from the account's own submissions, which are all the API can read)
 - Until graphrt-plugins' review workflow reads `upload_key` of the record, reconcile leaves a copy of every
   archive that goes to a human at the old path `publish/submissions/<id>.tar.gz` (the scanner cannot read it).
   Submissions made before this version keep their archive there and have no `scan`.
+
+## Measurements
+
+On a development machine (24 cores), image as deployed, container run like Lambda (`--read-only`, 3008 MB limit,
+no network, unprivileged user), ClamAV 1.4 with the databases of 2026-12-07 (`main` 89 MB, `daily` 23 MB,
+`bytecode` 0.3 MB):
+
+| What | Result |
+|------|--------|
+| `scanner --local` on a two file plugin, all layers, ClamAV databases loaded for the run | 5.2 s |
+| peak memory of the container for two scans (cgroup `memory.peak`) | 960 MiB |
+| `freshclam` of all three databases from nothing | 15 s |
+| OSV npm dump to index (`all.zip` 223 MB, 233,707 records) | 25 s; 228,486 packages, 236,090 advisories; index 28.8 MB, 2.8 MB gzipped |
+
+Lambda has fewer cores than this machine, so the first live numbers (REPORT lines of the scanner function) replace
+these: the live end to end test of M5 records them. CI prints the same two numbers in the step summary of the
+`Scanner image` job on every run.
