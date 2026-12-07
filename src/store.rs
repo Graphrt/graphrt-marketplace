@@ -94,6 +94,63 @@ impl ObjectStore for MemoryStore {
     }
 }
 
+/// Large files for the feeds function (the ClamAV databases): streamed from disk, overwriting what is there.
+pub trait FileStore: ObjectStore {
+    fn put_file(
+        &self,
+        key: &str,
+        path: &std::path::Path,
+    ) -> impl Future<Output = Result<(), WriteError>> + Send;
+    /// Small objects, overwriting what is there.
+    fn put_bytes(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<(), WriteError>> + Send;
+}
+
+impl FileStore for S3Store {
+    async fn put_file(&self, key: &str, path: &std::path::Path) -> Result<(), WriteError> {
+        let full_key = format!("{}{}", self.prefix, key);
+        let failed = |message: String| WriteError::Failed {
+            key: full_key.clone(),
+            message,
+        };
+        let body = aws_sdk_s3::primitives::ByteStream::from_path(path)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        self.client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(&full_key)
+            .body(body)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|error| failed(aws_sdk_s3::error::DisplayErrorContext(&error).to_string()))
+    }
+
+    async fn put_bytes(&self, key: &str, bytes: Vec<u8>) -> Result<(), WriteError> {
+        self.put(key, bytes, WriteCondition::Any).await
+    }
+}
+
+impl FileStore for SharedMemoryStore {
+    async fn put_file(&self, key: &str, path: &std::path::Path) -> Result<(), WriteError> {
+        let bytes = std::fs::read(path).map_err(|error| WriteError::Failed {
+            key: key.to_owned(),
+            message: error.to_string(),
+        })?;
+        self.insert(key, bytes);
+        Ok(())
+    }
+
+    async fn put_bytes(&self, key: &str, bytes: Vec<u8>) -> Result<(), WriteError> {
+        self.insert(key, bytes);
+        Ok(())
+    }
+}
+
 /// How a write may replace what is there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteCondition {
@@ -140,6 +197,9 @@ pub trait PublishStore: Send + Sync {
         &self,
         key: &str,
     ) -> impl Future<Output = Result<Option<ObjectInfo>, StoreError>> + Send;
+    /// Copies an object inside the bucket (the role may read `v1/*` and write `v1/publish/*`). `Ok(false)` when
+    /// the source is missing.
+    fn copy(&self, from: &str, to: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
     /// A URL that accepts one `PUT` of exactly `size` bytes with this base64 sha256, for `expires`.
     fn presign_put(
         &self,
@@ -241,6 +301,33 @@ impl PublishStore for S3Store {
             }
             Err(error) => Err(StoreError::Read {
                 key: full_key,
+                message: aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
+            }),
+        }
+    }
+
+    async fn copy(&self, from: &str, to: &str) -> Result<bool, StoreError> {
+        let (source, target) = (
+            format!("{}{}", self.prefix, from),
+            format!("{}{}", self.prefix, to),
+        );
+        match self
+            .client
+            .copy_object()
+            .bucket(&self.bucket)
+            .copy_source(format!("{}/{}", self.bucket, source))
+            .key(&target)
+            .send()
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(SdkError::ServiceError(service_error))
+                if matches!(service_error.raw().status().as_u16(), 403 | 404) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(StoreError::Read {
+                key: source,
                 message: aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
             }),
         }
@@ -354,6 +441,16 @@ impl PublishStore for SharedMemoryStore {
                 base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&bytes)),
             ),
         }))
+    }
+
+    async fn copy(&self, from: &str, to: &str) -> Result<bool, StoreError> {
+        match self.read(from) {
+            Some(bytes) => {
+                self.insert(to, bytes);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     async fn presign_put(

@@ -34,6 +34,8 @@ env:
   AWS_ROLE_ARN: arn:aws:iam::389831884942:role/gha-deploy-graphrt-marketplace
   CFN_EXEC_ROLE_ARN: arn:aws:iam::389831884942:role/graphrt-marketplace-cfn-exec
   ARTIFACTS_BUCKET: graphrt-marketplace-artifacts-389831884942
+  # The scanner and feeds image (one image, tag = the version; the repository's tags are immutable).
+  SCANNER_REPOSITORY: 389831884942.dkr.ecr.ap-southeast-1.amazonaws.com/graphrt-marketplace-scanner
 
 jobs:
   plan:
@@ -81,8 +83,13 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-lambda
-      - run: cargo test --locked
+      - run: cargo test --all-features --locked
       - run: cargo lambda build --release --arm64 --output-format zip --locked
+      - name: Build the scanner and feeds binaries
+        run: |
+          cargo build --release --locked --features engine --bin scanner --bin feeds
+          mkdir -p container/bin
+          install -m 0755 target/release/scanner target/release/feeds container/bin/
       - uses: aws-actions/setup-sam@v2
         with:
           use-installer: true
@@ -90,6 +97,23 @@ jobs:
         with:
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+
+      # The scanner function is a container image: it must be in ECR before the stack is created or updated. The
+      # tags are immutable, so a version already pushed is kept (a change of the image needs a version bump).
+      - uses: aws-actions/amazon-ecr-login@v2
+      - name: Push the scanner image
+        id: image
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          if aws ecr describe-images --repository-name graphrt-marketplace-scanner --image-ids "imageTag=$VERSION" >/dev/null 2>&1; then
+            echo "$SCANNER_REPOSITORY:$VERSION is already in ECR"
+          else
+            docker build --platform linux/amd64 --provenance=false -t "$SCANNER_REPOSITORY:$VERSION" container
+            docker push "$SCANNER_REPOSITORY:$VERSION"
+          fi
+          echo "uri=$SCANNER_REPOSITORY:$VERSION" >> "$GITHUB_OUTPUT"
 
       # CloudFront needs the certificate in us-east-1. It is requested once (DNS validation); until it is ISSUED
       # (the validation CNAME is on Cloudflare) the stack serves only the CloudFront domain.
@@ -131,12 +155,13 @@ jobs:
         env:
           CERTIFICATE_ARN: ${{ steps.certificate.outputs.arn }}
           VERSION: ${{ needs.plan.outputs.version }}
+          IMAGE_URI: ${{ steps.image.outputs.uri }}
         run: |
           set -euo pipefail
           # SAM refuses an empty override; without a certificate the template's empty defaults apply.
-          parameters=(--parameter-overrides "DomainName=-" "CertificateArn=-")
+          parameters=(--parameter-overrides "DomainName=-" "CertificateArn=-" "ScannerImageUri=$IMAGE_URI")
           if [ -n "$CERTIFICATE_ARN" ]; then
-            parameters=(--parameter-overrides "DomainName=$DOMAIN_NAME" "CertificateArn=$CERTIFICATE_ARN")
+            parameters=(--parameter-overrides "DomainName=$DOMAIN_NAME" "CertificateArn=$CERTIFICATE_ARN" "ScannerImageUri=$IMAGE_URI")
           fi
           sam deploy \
             --template-file template.yaml \

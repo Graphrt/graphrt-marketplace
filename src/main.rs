@@ -5,10 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use graphrt_marketplace::api::{self, Body};
+use graphrt_marketplace::audit::S3Audit;
 use graphrt_marketplace::bedrock::BedrockEmbedder;
 use graphrt_marketplace::cache::CatalogCache;
 use graphrt_marketplace::identity::CollabIdentity;
-use graphrt_marketplace::publish::{self, PublishContext};
+use graphrt_marketplace::publish::{self, PublishContext, RateLimits};
+use graphrt_marketplace::queue::SqsQueue;
+use graphrt_marketplace::scan::decision::Thresholds;
 use graphrt_marketplace::search::SearchEngine;
 use graphrt_marketplace::store::S3Store;
 use lambda_http::{Body as LambdaBody, Error, Request, RequestExt, Response, run, service_fn};
@@ -20,7 +23,7 @@ const DEFAULT_BEDROCK_REGION: &str = "ap-southeast-1";
 
 struct App {
     cache: CatalogCache<S3Store>,
-    publish: PublishContext<S3Store, CollabIdentity>,
+    publish: PublishContext<S3Store, CollabIdentity, SqsQueue, S3Audit>,
     search: SearchEngine<S3Store, BedrockEmbedder>,
 }
 
@@ -44,6 +47,10 @@ async fn main() -> Result<(), Error> {
         .unwrap_or(DEFAULT_REFRESH_SECONDS);
     let collab_url = std::env::var("COLLAB_URL").unwrap_or_else(|_| DEFAULT_COLLAB_URL.to_owned());
 
+    let queue_url = std::env::var("SCAN_QUEUE_URL").map_err(|_| "SCAN_QUEUE_URL is not set")?;
+    let audit_bucket = std::env::var("AUDIT_BUCKET").map_err(|_| "AUDIT_BUCKET is not set")?;
+    let limits = RateLimits::from_env_text(std::env::var("RATE_LIMITS").ok().as_deref());
+
     let bedrock_region =
         std::env::var("BEDROCK_REGION").unwrap_or_else(|_| DEFAULT_BEDROCK_REGION.to_owned());
 
@@ -65,8 +72,12 @@ async fn main() -> Result<(), Error> {
             Duration::from_secs(refresh_seconds),
         ),
         publish: PublishContext {
-            store: S3Store::new(client, bucket, prefix),
+            store: S3Store::new(client.clone(), bucket, prefix),
             identity: CollabIdentity::new(&collab_url)?,
+            queue: SqsQueue::new(aws_sdk_sqs::Client::new(&config), queue_url),
+            audit: S3Audit::new(client, audit_bucket),
+            limits,
+            thresholds: Thresholds::default(),
         },
     });
 

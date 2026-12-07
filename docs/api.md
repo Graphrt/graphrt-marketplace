@@ -149,9 +149,28 @@ collab `/v1/me` who it is and never stores the token. Answers are `no-store`.
 |---------|--------------|
 | `GET /v1/publish/me` | The account and its publishers (`status` `pending` until Graphrt approves the publisher at its first review) |
 | `POST /v1/publish/submissions` | `{"publisher", "publisher_name" (first time), "name", "version", "size_bytes", "sha256"}`: claims the publisher slug and the plugin name for this account (first come; official names refused), records the submission (`uploading`) and answers with a presigned `upload` (`PUT`, exact `content-length` and `x-amz-checksum-sha256`, 15 minutes) |
-| `POST /v1/publish/submissions/<id>/complete` | Checks the upload's size and sha256 and queues it for review (`pending`) |
-| `GET /v1/publish/submissions`, `GET /v1/publish/submissions/<id>` | The account's submissions: `uploading`, `pending`, `in_review` (`review_url`: the draft pull request), `approved`, `rejected` (`note`) |
+| `POST /v1/publish/submissions/<id>/complete` | Checks the upload's size and sha256 and queues it for the scan (`scanning`). Asking again while it is `scanning` queues it once more (a lost queue message) |
+| `GET /v1/publish/submissions`, `GET /v1/publish/submissions/<id>` | The account's submissions: `uploading`, `scanning`, `pending` (scanned, waiting for a human), `in_review` (`review_url`: the draft pull request), `approved`, `rejected` (`note`) |
 
-Uploads stay in a quarantine that is never served. Graphrt reviews each version in a pull request of
+A submission has, besides its metadata: `upload_key` (where the archive is below `v1/`), and once scanned `scan`:
+
+| Field | Meaning |
+|-------|---------|
+| `scan.verdict` | `reject` (a `block` finding), `review` or `clean`, from the rules alone |
+| `scan.complete` | Every layer ran, every file was read, no feed was stale. A scan that is not complete is never `clean` |
+| `scan.findings[]` | `{code, class, file, line, message}`, `class` is `block`, `review` or `info`. At most 100 |
+| `scan.permissions` | `declared` (manifest), `observed` (capabilities seen in the code), `domains`, `added` (against the last published version) |
+| `scan.decision` | `outcome` `rejected` or `review`, `reasons[]` (the rule of the design, a code and a detail), `auto_eligible` |
+| `scan.shadow` | Always `true` for now: `auto_eligible` says what would happen, nothing is published by it and a human still reviews everything that is not rejected |
+
+A `block` finding rejects the submission at once (`status` `rejected`, `note` names the codes and files). Everything
+else goes to `pending` for a human. A scan that fails, is incomplete or used a feed older than 48 hours is a review,
+never a pass and never a rejection. `scan` is absent on submissions made before the scan existed. Clients that do not
+know `scanning` or `scan` should show `status` and `note` as they are.
+
+Limits per account (they answer `429`, and the hit is recorded): 10 submissions waiting, 20 per day, 100 per 30 days,
+3 plugin names claimed for the first time per week, 2 publisher slugs.
+
+Uploads stay in a quarantine that is never served (`v1/publish/uploads/`). Graphrt reviews each version in a pull request of
 Graphrt/graphrt-plugins; the release workflow re-packs and signs what was reviewed and serves the tarball under
 `/blobs/tarballs/`. Publisher keys are never trusted (D12). At most 10 submissions per account wait at a time.
