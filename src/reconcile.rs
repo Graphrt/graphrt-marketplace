@@ -13,7 +13,7 @@ use crate::publish::{
 use crate::scan::decision::{
     Decision, Outcome, PublisherFacts, Thresholds, decide, note_for, summarize,
 };
-use crate::scan::record::{BaselineRef, FeedState, Layers, ScanPointer, ScanRecord, scan_key};
+use crate::scan::record::{BaselineRef, FeedState, Layers, ScanPointer, ScanRecord};
 use crate::store::{PublishStore, WriteCondition, WriteError};
 
 /// A submission that has waited this long for its scan record becomes a review.
@@ -76,6 +76,7 @@ pub fn publisher_facts(
         })
         .unwrap_or_default();
     PublisherFacts {
+        announced: (submission.name.clone(), submission.version.clone()),
         publisher_status: publisher.map(|publisher| publisher.status.clone()),
         same_account: publisher
             .is_some_and(|publisher| publisher.account_id == submission.account_id),
@@ -105,8 +106,15 @@ async fn read<S: PublishStore, T: serde::de::DeserializeOwned>(
     }
 }
 
-/// Decides a submission that is `scanning`. Safe to run any number of times and concurrently: the write is
-/// conditional on the record it read.
+/// Decides a submission whose scan finished, or fails closed when it never does. Safe to run any number of times
+/// and concurrently: the write is conditional on the record it read.
+///
+/// - `scanning`: the record the pointer names decides it; no record after [`STUCK_AFTER_SECONDS`] is a review with a
+///   provisional summary (`scan.provisional`);
+/// - `pending` or `in_review` with a provisional summary: a record that arrives late replaces it, so a `block`
+///   found after the timeout is not lost (a `pending` one is rejected; one already `in_review` gets the finding on
+///   its note and summary for the reviewer, and the event is audited);
+/// - anything else is left alone.
 pub async fn reconcile_submission<S: PublishStore, A: AuditSink>(
     store: &S,
     audit: &A,
@@ -118,90 +126,84 @@ pub async fn reconcile_submission<S: PublishStore, A: AuditSink>(
     let Some((submission, etag)) = read::<S, Submission>(store, &submission_key(id)).await? else {
         return Ok(Reconciled::Skipped);
     };
-    if submission.status != Status::Scanning {
+    let provisional_before = submission.scan.as_ref().is_some_and(|scan| scan.provisional);
+    let open = match submission.status {
+        Status::Scanning => true,
+        Status::Pending | Status::InReview => provisional_before,
+        _ => false,
+    };
+    if !open {
         return Ok(Reconciled::Skipped);
     }
-    let pointer = read::<S, ScanPointer>(store, &crate::scan::record::pointer_key(id)).await?;
-    let (record, record_key) = match pointer {
-        Some((pointer, _))
-            if pointer.sha256 == submission.sha256
-                && pointer.record_key.starts_with("publish/scans/") =>
-        {
-            match read::<S, ScanRecord>(store, &pointer.record_key).await? {
-                Some((record, _)) if record.sha256 == submission.sha256 => {
-                    (record, pointer.record_key)
-                }
-                _ => return Ok(Reconciled::Waiting),
+    let found = real_record(store, &submission).await?;
+    let (record, record_key, provisional) = match found {
+        Some((record, key)) => (record, key, false),
+        None if provisional_before => return Ok(Reconciled::Waiting),
+        None => {
+            let waited = now_unix.saturating_sub(unix_from_iso(&submission.updated_at).unwrap_or(now_unix));
+            if waited < STUCK_AFTER_SECONDS {
+                return Ok(Reconciled::Waiting);
             }
+            let why = "the scan did not finish; a human reviews it";
+            let record = ScanRecord::failed(&submission.sha256, id, "none", why, Vec::<FeedState>::new(), Layers::default());
+            (record, String::new(), true)
         }
-        // A record of the same bytes written for an earlier submission, whose pointer this one never got.
-        _ => match read::<S, ScanRecord>(store, &scan_key(&submission.sha256)).await? {
-            Some((record, _)) if record.sha256 == submission.sha256 => {
-                (record, scan_key(&submission.sha256))
-            }
-            _ => {
-                let waited = now_unix
-                    .saturating_sub(unix_from_iso(&submission.updated_at).unwrap_or(now_unix));
-                if waited < STUCK_AFTER_SECONDS {
-                    return Ok(Reconciled::Waiting);
-                }
-                let why = "the scan did not finish; a human reviews it";
-                let record = ScanRecord::failed(
-                    &submission.sha256,
-                    id,
-                    "none",
-                    why,
-                    Vec::<FeedState>::new(),
-                    Layers::default(),
-                );
-                (record, scan_key(&submission.sha256))
-            }
-        },
     };
 
-    let publisher = read::<S, Publisher>(
-        store,
-        &format!("publish/publishers/{}.json", submission.publisher),
-    )
-    .await?
-    .map(|(publisher, _)| publisher);
+    let publisher = read::<S, Publisher>(store, &format!("publish/publishers/{}.json", submission.publisher))
+        .await?
+        .map(|(publisher, _)| publisher);
     let facts = publisher_facts(snapshot, publisher.as_ref(), &submission);
     let decision: Decision = decide(&record, &facts, thresholds, now_unix);
-    let summary = summarize(&record, &record_key, decision);
-    let note = note_for(&summary);
+    let summary = summarize(&record, &record_key, decision, provisional);
     let rejected = summary.decision.outcome == Outcome::Rejected;
+    let late = provisional_before && !provisional;
+    let was_pending = submission.status != Status::InReview;
+    // A late result on a submission a reviewer already has keeps the status the workflow gave it.
+    let status = match (rejected, was_pending) {
+        (true, true) => Status::Rejected,
+        (_, _) if submission.status == Status::InReview => Status::InReview,
+        _ => Status::Pending,
+    };
+    let mut note = note_for(&summary);
+    if late && rejected && status == Status::InReview {
+        note = format!("The scan finished late and found problems, do not merge. {note}");
+        note.truncate(500);
+    }
     let decided = Submission {
-        status: if rejected {
-            Status::Rejected
-        } else {
-            Status::Pending
-        },
+        status,
         updated_at: crate::clock::iso_from_unix(now_unix),
         note: Some(note),
         upload_key: Some(upload_key(id)),
         scan: Some(summary.clone()),
         ..submission
     };
+    let bytes = serde_json::to_vec(&decided).map_err(|failure| ReconcileError::Storage(failure.to_string()))?;
+    match store.put(&submission_key(id), bytes, WriteCondition::Matches(etag)).await {
+        Ok(()) => {}
+        Err(WriteError::Conflict { .. }) => return Err(ReconcileError::Conflict),
+        Err(failure) => return Err(ReconcileError::Storage(failure.to_string())),
+    }
     // The review workflow of graphrt-plugins still reads the archive where the API used to keep it. Until it reads
     // `upload_key` of the record, a copy stays there for what goes to a human (the scanner never reads that path).
-    if !rejected {
+    // It is made after the record is written, so a conflict above leaves no copy of a submission nobody decided.
+    if decided.status == Status::Pending {
         store
             .copy(&upload_key(id), &legacy_upload_key(id))
             .await
             .map_err(|failure| ReconcileError::Storage(failure.to_string()))?;
     }
-    let bytes = serde_json::to_vec(&decided)
-        .map_err(|failure| ReconcileError::Storage(failure.to_string()))?;
-    match store
-        .put(&submission_key(id), bytes, WriteCondition::Matches(etag))
-        .await
-    {
-        Ok(()) => {}
-        Err(WriteError::Conflict { .. }) => return Err(ReconcileError::Conflict),
-        Err(failure) => return Err(ReconcileError::Storage(failure.to_string())),
-    }
 
-    let mut completed = AuditEvent::new("scan.completed", "reconcile");
+    let mut completed = AuditEvent::new(
+        if provisional {
+            "scan.timed_out"
+        } else if late {
+            "scan.late_result"
+        } else {
+            "scan.completed"
+        },
+        "reconcile",
+    );
     completed.account_id = Some(decided.account_id.clone());
     completed.publisher = Some(decided.publisher.clone());
     completed.plugin = Some(decided.name.clone());
@@ -215,22 +217,184 @@ pub async fn reconcile_submission<S: PublishStore, A: AuditSink>(
         "record_key": summary.record_key,
         "feeds": record.feeds,
         "failure": record.failure,
+        "status": decided.status,
     });
     let mut decision_event = completed.clone();
-    decision_event.kind = if rejected {
-        "decision.rejected"
-    } else {
-        "decision.review"
-    }
-    .to_owned();
+    decision_event.kind = if rejected { "decision.rejected" } else { "decision.review" }.to_owned();
     decision_event.detail = serde_json::json!({
         "auto_eligible": summary.decision.auto_eligible,
         "reasons": summary.decision.reasons,
         "shadow": true,
+        "provisional": provisional,
     });
     audit.append(completed).await;
     audit.append(decision_event).await;
     Ok(Reconciled::Updated(Box::new(decided)))
+}
+
+/// The scan record the pointer of this submission names, when the scanner wrote it. A record found by the sha256
+/// alone is not used: it may have been made for another baseline (design, review finding 4).
+async fn real_record<S: PublishStore>(
+    store: &S,
+    submission: &Submission,
+) -> Result<Option<(ScanRecord, String)>, ReconcileError> {
+    let Some((pointer, _)) =
+        read::<S, ScanPointer>(store, &crate::scan::record::pointer_key(&submission.id)).await?
+    else {
+        return Ok(None);
+    };
+    if pointer.sha256 != submission.sha256 || !pointer.record_key.starts_with("publish/scans/") {
+        return Ok(None);
+    }
+    Ok(read::<S, ScanRecord>(store, &pointer.record_key)
+        .await?
+        .filter(|(record, _)| record.sha256 == submission.sha256)
+        .map(|(record, _)| (record, pointer.record_key)))
+}
+
+/// The submissions that still wait for a scan, or have a provisional decision a late record may replace. The API
+/// role cannot list the bucket, so this one document (`publish/sweep/open.json`) is the list.
+const SWEEP_KEY: &str = "publish/sweep/open.json";
+/// A provisional decision is watched this long for a late record.
+const PROVISIONAL_WATCH_SECONDS: u64 = 24 * 3600;
+const SWEEP_ATTEMPTS: usize = 6;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SweepIndex {
+    pub entries: Vec<SweepEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SweepEntry {
+    pub id: String,
+    /// Unix seconds when it was queued for the scan.
+    pub since: u64,
+}
+
+async fn edit_index<S: PublishStore>(
+    store: &S,
+    change: impl Fn(&mut SweepIndex),
+) -> Result<(), ReconcileError> {
+    for _ in 0..SWEEP_ATTEMPTS {
+        let (mut index, condition) = match read::<S, SweepIndex>(store, SWEEP_KEY).await? {
+            Some((index, etag)) => (index, WriteCondition::Matches(etag)),
+            None => (SweepIndex::default(), WriteCondition::Absent),
+        };
+        change(&mut index);
+        let bytes = serde_json::to_vec(&index).map_err(|failure| ReconcileError::Storage(failure.to_string()))?;
+        match store.put(SWEEP_KEY, bytes, condition).await {
+            Ok(()) => return Ok(()),
+            Err(WriteError::Conflict { .. }) => {}
+            Err(failure) => return Err(ReconcileError::Storage(failure.to_string())),
+        }
+    }
+    Err(ReconcileError::Conflict)
+}
+
+/// Puts a submission on the list (when it is queued for the scan).
+pub async fn watch<S: PublishStore>(store: &S, id: &str, now_unix: u64) -> Result<(), ReconcileError> {
+    edit_index(store, |index| {
+        if !index.entries.iter().any(|entry| entry.id == id) {
+            index.entries.push(SweepEntry { id: id.to_owned(), since: now_unix });
+        }
+    })
+    .await
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    pub checked: usize,
+    pub decided: usize,
+    pub kept: usize,
+    pub dropped: usize,
+    pub errors: Vec<String>,
+}
+
+/// The scheduled run: every submission on the list is reconciled, so one whose scanner died, whose message went to
+/// the dead letter queue or whose result came late reaches a decision without anybody asking about it.
+pub async fn sweep<S: PublishStore, A: AuditSink>(
+    store: &S,
+    audit: &A,
+    snapshot: Option<&Snapshot>,
+    thresholds: &Thresholds,
+    now_unix: u64,
+) -> Result<SweepReport, ReconcileError> {
+    let mut report = SweepReport::default();
+    let Some((index, _)) = read::<S, SweepIndex>(store, SWEEP_KEY).await? else {
+        return Ok(report);
+    };
+    let mut done = Vec::new();
+    for entry in &index.entries {
+        report.checked += 1;
+        let age = now_unix.saturating_sub(entry.since);
+        match reconcile_submission(store, audit, snapshot, thresholds, &entry.id, now_unix).await {
+            Ok(Reconciled::Updated(submission)) => {
+                report.decided += 1;
+                let provisional = submission.scan.as_ref().is_some_and(|scan| scan.provisional);
+                if !provisional || age > PROVISIONAL_WATCH_SECONDS {
+                    done.push(entry.id.clone());
+                }
+            }
+            Ok(Reconciled::Waiting) if age > PROVISIONAL_WATCH_SECONDS => done.push(entry.id.clone()),
+            Ok(Reconciled::Waiting) => {}
+            Ok(Reconciled::Skipped) => done.push(entry.id.clone()),
+            Err(failure) => report.errors.push(format!("{}: {failure}", entry.id)),
+        }
+    }
+    report.dropped = done.len();
+    report.kept = report.checked - done.len();
+    if !done.is_empty() {
+        edit_index(store, |index| index.entries.retain(|entry| !done.contains(&entry.id))).await?;
+    }
+    Ok(report)
+}
+
+/// `v1/publish/scans/by-submission/<id>.json` to `<id>`; anything else is not ours.
+pub fn submission_id<'a>(prefix: &str, key: &'a str) -> Option<&'a str> {
+    let id = key
+        .strip_prefix(prefix)?
+        .strip_prefix("publish/scans/by-submission/")?
+        .strip_suffix(".json")?;
+    (!id.is_empty() && id.len() <= 40 && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+        .then_some(id)
+}
+
+/// What the reconcile function does with an event: an S3 notification of a scan pointer reconciles that
+/// submission, anything else (the schedule) sweeps the list. An error makes the invocation fail, which the platform
+/// retries and an alarm reports.
+pub async fn handle_event<S: PublishStore, A: AuditSink>(
+    store: &S,
+    audit: &A,
+    snapshot: Option<&Snapshot>,
+    thresholds: &Thresholds,
+    prefix: &str,
+    event: &serde_json::Value,
+    now_unix: u64,
+) -> Result<(), String> {
+    let mut failures = Vec::new();
+    match event.get("Records").and_then(serde_json::Value::as_array) {
+        Some(records) => {
+            for record in records {
+                let key = record.pointer("/s3/object/key").and_then(serde_json::Value::as_str);
+                let Some(id) = key.and_then(|key| submission_id(prefix, key)) else {
+                    tracing::warn!(?key, "not a scan pointer; ignored");
+                    continue;
+                };
+                match reconcile_submission(store, audit, snapshot, thresholds, id, now_unix).await {
+                    Ok(done) => tracing::info!(submission = id, result = ?std::mem::discriminant(&done), "reconciled"),
+                    Err(failure) => failures.push(format!("{id}: {failure}")),
+                }
+            }
+        }
+        None => match sweep(store, audit, snapshot, thresholds, now_unix).await {
+            Ok(report) => {
+                tracing::info!(?report, "swept");
+                failures.extend(report.errors);
+            }
+            Err(failure) => failures.push(format!("sweep: {failure}")),
+        },
+    }
+    if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
 }
 
 #[cfg(test)]
@@ -238,7 +402,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use crate::audit::MemoryAudit;
-    use crate::scan::record::{BaselineOutcome, Layers as RecordLayers, SCAN_SCHEMA, pointer_key};
+    use crate::scan::record::{BaselineOutcome, Layers as RecordLayers, SCAN_SCHEMA, pointer_key, scan_key};
     use crate::scan::rules::{Class, Finding, ScanReport, Verdict};
     use crate::store::SharedMemoryStore;
 

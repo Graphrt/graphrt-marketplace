@@ -77,6 +77,9 @@ impl RateLimits {
         }
     }
 }
+/// Asking `complete` again for a submission that is `scanning` queues it again only after this long.
+const REQUEUE_AFTER_SECONDS: u64 = 300;
+const UPLOAD_ABANDONED_SECONDS: u64 = 3600;
 const UPLOAD_EXPIRES: Duration = Duration::from_secs(15 * 60);
 const MAX_BODY_BYTES: usize = 16 * 1024;
 const RESERVED_SLUGS: &[&str] = &[
@@ -532,11 +535,25 @@ async fn create_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
     let (mut open, mut today, mut month) = (0usize, 0usize, 0usize);
     let mut names: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     let now_seconds = now_unix();
-    for id in &index.submissions {
-        if let Some((existing, _)) =
-            read_json::<S, Submission>(&context.store, &submission_key(id)).await?
-        {
-            if existing.status.is_open() {
+    // The account's submissions are read together (16 at a time), not one after the other.
+    let mut reads: Vec<Result<Option<(Submission, String)>, Response>> = Vec::new();
+    let keys: Vec<String> = index.submissions.iter().map(|id| submission_key(id)).collect();
+    for chunk in keys.chunks(16) {
+        let batch = futures::future::join_all(
+            chunk
+                .iter()
+                .map(|key| read_json::<S, Submission>(&context.store, key)),
+        )
+        .await;
+        reads.extend(batch);
+    }
+    for read in reads {
+        if let Some((existing, _)) = read? {
+            let created = unix_from_iso(&existing.created_at).unwrap_or(0);
+            // An upload that was never completed stops counting after an hour (the presigned URL lasts 15 minutes).
+            let abandoned =
+                existing.status == Status::Uploading && now_seconds.saturating_sub(created) > UPLOAD_ABANDONED_SECONDS;
+            if existing.status.is_open() && !abandoned {
                 open += 1;
             }
             if existing.name == request.name
@@ -551,7 +568,6 @@ async fn create_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
                     ),
                 ));
             }
-            let created = unix_from_iso(&existing.created_at).unwrap_or(0);
             if now_seconds.saturating_sub(created) < 86_400 {
                 today += 1;
             }
@@ -803,11 +819,18 @@ async fn complete_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
         Status::Uploading => {}
         // Asked again while the scan has not started: the queue message may have been lost, send it again.
         Status::Scanning => {
-            enqueue(context, snapshot, &submission).await?;
-            return Ok(ok(
-                200,
-                json!(refreshed(context, snapshot, submission).await),
-            ));
+            let waited = now_unix().saturating_sub(unix_from_iso(&submission.updated_at).unwrap_or(0));
+            if waited < REQUEUE_AFTER_SECONDS {
+                return Ok(ok(200, json!(refreshed(context, snapshot, submission).await)));
+            }
+            let requeued = Submission { updated_at: now_iso(), ..submission };
+            context
+                .store
+                .put(&submission_key(id), to_bytes(&requeued)?, WriteCondition::Matches(etag))
+                .await
+                .map_err(write_failed)?;
+            enqueue(context, snapshot, &requeued).await?;
+            return Ok(ok(200, json!(refreshed(context, snapshot, requeued).await)));
         }
         _ => return Ok(ok(200, json!(submission))),
     }
@@ -867,7 +890,20 @@ async fn complete_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
         )
         .await
         .map_err(write_failed)?;
-    enqueue(context, snapshot, &queued).await?;
+    if let Err(failure) = enqueue(context, snapshot, &queued).await {
+        // Back to `uploading`, so that asking again goes through the whole step instead of waiting for the
+        // requeue interval of a message that was never sent.
+        if let Ok(Some((_, etag))) = read_json::<S, Submission>(&context.store, &submission_key(id)).await {
+            let restored = Submission { status: Status::Uploading, updated_at: now_iso(), ..queued.clone() };
+            let _ = context.store.put(&submission_key(id), to_bytes(&restored)?, WriteCondition::Matches(etag)).await;
+        }
+        return Err(failure);
+    }
+    // The sweeper finds a submission whose scan never arrives through this list (best effort: the next read of the
+    // submission and the 30 minute rule still apply without it).
+    if let Err(failure) = crate::reconcile::watch(&context.store, &queued.id, now_unix()).await {
+        tracing::error!(%failure, submission = %queued.id, "could not add the submission to the sweep list");
+    }
     let mut event = AuditEvent::new("submission.queued", "api");
     event.account_id = Some(queued.account_id.clone());
     event.publisher = Some(queued.publisher.clone());
@@ -1336,8 +1372,8 @@ mod tests {
         )
         .await;
         assert_eq!(
-            body["status"], "scanning",
-            "recorded, so the next ask can queue it"
+            body["status"], "uploading",
+            "back to the step that queues it"
         );
         context
             .queue

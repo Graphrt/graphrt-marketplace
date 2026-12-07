@@ -14,13 +14,20 @@ pub const FEEDS_SCHEMA: &str = "graphrt.scan-feeds/1";
 pub const FEED_STALE_SECONDS: u64 = 48 * 3600;
 
 pub const FEEDS_MANIFEST_KEY: &str = "scan-feeds/manifest.json";
-pub const OSV_INDEX_KEY: &str = "scan-feeds/osv-npm.json.gz";
-pub const CLAMAV_PREFIX: &str = "scan-feeds/clamav/";
+/// Name of the advisory index in the manifest. The objects are stored under versioned keys (the sha256 is in the
+/// key), so a file the manifest names is never overwritten and a half finished refresh changes nothing.
+pub const FEED_OSV: &str = "osv-npm";
 /// The databases ClamAV needs, as freshclam names them.
 pub const CLAMAV_FILES: [&str; 3] = ["main.cvd", "daily.cvd", "bytecode.cvd"];
 
 pub fn scan_key(sha256: &str) -> String {
     format!("publish/scans/{sha256}.json")
+}
+
+/// The record of one submission when the shared one of its sha256 cannot be used (it exists for another baseline
+/// or is older than the feeds allow, or this scan is not stable). Written once per submission as well.
+pub fn submission_record_key(submission_id: &str) -> String {
+    format!("publish/scans/submissions/{submission_id}.json")
 }
 
 pub fn pointer_key(submission_id: &str) -> String {
@@ -82,8 +89,17 @@ pub struct FeedEntry {
     pub sha256: String,
     pub bytes: u64,
     pub version: Option<String>,
+    /// Records in the file (advisories of the index), to refuse a refresh that shrinks a feed.
+    #[serde(default)]
+    pub count: Option<u64>,
     /// When the feed function last confirmed this file against its source.
     pub fetched_at: String,
+}
+
+impl FeedsManifest {
+    pub fn entry(&self, name: &str) -> Option<&FeedEntry> {
+        self.feeds.iter().find(|entry| entry.name == name)
+    }
 }
 
 /// How the comparison with the last published version went.

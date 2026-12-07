@@ -14,7 +14,7 @@ use crate::scan::rules::{Class, Finding};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
-use crate::scan::record::{CLAMAV_FILES, CLAMAV_PREFIX, FeedsManifest};
+use crate::scan::record::{CLAMAV_FILES, FeedsManifest};
 use crate::store::ObjectStore;
 
 pub const CLAMSCAN_TIMEOUT: Duration = Duration::from_secs(180);
@@ -58,12 +58,13 @@ impl MalwareEngine for ClamScanner {
             .await
             .map_err(|failure| format!("database directory: {failure}"))?;
         for file in CLAMAV_FILES {
-            let key = format!("{CLAMAV_PREFIX}{file}");
             let entry = manifest
-                .feeds
-                .iter()
-                .find(|entry| entry.key == key)
+                .entry(file)
                 .ok_or_else(|| format!("the feed manifest has no {file}"))?;
+            let key = entry.key.clone();
+            if !key.starts_with("scan-feeds/") {
+                return Err(format!("the feed manifest names {key}, outside scan-feeds/"));
+            }
             let target = self.database_dir.join(file);
             if let Ok(existing) = tokio::fs::read(&target).await
                 && hex::encode(Sha256::digest(&existing)) == entry.sha256

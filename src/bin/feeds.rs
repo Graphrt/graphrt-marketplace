@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use graphrt_marketplace::scan::engine::feeds::{FeedsJob, OSV_NPM_URL};
+use graphrt_marketplace::scan::engine::feeds::{FeedLimits, FeedsJob, OSV_NPM_URL};
 use graphrt_marketplace::store::S3Store;
 use lambda_runtime::{Error, LambdaEvent, service_fn};
 use serde_json::Value;
@@ -18,6 +18,7 @@ async fn main() -> Result<(), Error> {
         )
         .with_current_span(false)
         .without_time()
+        .with_writer(std::io::stderr)
         .init();
     let bucket =
         std::env::var("MARKETPLACE_BUCKET").map_err(|_| "MARKETPLACE_BUCKET is not set")?;
@@ -30,6 +31,7 @@ async fn main() -> Result<(), Error> {
         freshclam: std::env::var("FRESHCLAM")
             .map_or_else(|_| PathBuf::from("/usr/bin/freshclam"), PathBuf::from),
         osv_url: std::env::var("OSV_NPM_URL").unwrap_or_else(|_| OSV_NPM_URL.to_owned()),
+        limits: FeedLimits::default(),
     });
     lambda_runtime::run(service_fn(move |_: LambdaEvent<Value>| {
         let job = std::sync::Arc::clone(&job);

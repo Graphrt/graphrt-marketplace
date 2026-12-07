@@ -19,18 +19,17 @@ use crate::model::sha256_hex;
 use crate::scan::diff::{FileTable, compare, counts_as_source};
 use crate::scan::osv::{self, OsvIndex};
 use crate::scan::record::{
-    BaselineOutcome, BaselineRef, CLAMAV_FILES, CLAMAV_PREFIX, FEED_STALE_SECONDS,
-    FEEDS_MANIFEST_KEY, FEEDS_SCHEMA, FeedState, FeedsManifest, Layers, OSV_INDEX_KEY, SCAN_SCHEMA,
-    ScanMessage, ScanPointer, ScanRecord, pointer_key, published_tarball_key, scan_key, upload_key,
+    BaselineOutcome, BaselineRef, CLAMAV_FILES, FEED_OSV, FEED_STALE_SECONDS, FEEDS_MANIFEST_KEY,
+    FEEDS_SCHEMA, FeedState, FeedsManifest, Layers, SCAN_SCHEMA, ScanMessage, ScanPointer,
+    ScanRecord, pointer_key, published_tarball_key, scan_key, submission_record_key, upload_key,
 };
 use crate::scan::rules::{self, Class, Finding, Verdict};
 use crate::scan::typosquat;
 use crate::store::{ObjectStore, PublishStore, StoreError, WriteCondition, WriteError};
 
-/// Where a record that is not complete is kept (the complete one of a sha256 is written once and shared).
-pub fn incomplete_key(submission_id: &str) -> String {
-    format!("publish/scans/incomplete/{submission_id}.json")
-}
+/// A shared record (one per sha256) is used again for another submission of the same bytes only while it is this
+/// young, so signatures and advisories learned since are applied to bytes that were clean before.
+pub const SHARED_RECORD_MAX_AGE_SECONDS: u64 = 12 * 3600;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScanError {
@@ -78,17 +77,50 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
     /// Scans what the message names and stores the record. Returns the record it stored or found.
     pub async fn process(&self, message: &ScanMessage) -> Result<ScanRecord, ScanError> {
         validate(message)?;
-        // The same bytes were scanned before: that record stands (written once, never changed).
-        if let Some((bytes, _)) = self.store.get_tagged(&scan_key(&message.sha256)).await?
-            && let Ok(existing) = serde_json::from_slice::<ScanRecord>(&bytes)
+        // This submission was scanned already (a duplicate message, a retry): that record stands.
+        let own_key = submission_record_key(&message.id);
+        if let Some(existing) = self.read_record(&own_key).await?
             && existing.sha256 == message.sha256
         {
-            self.write_pointer(message, &scan_key(&message.sha256))
-                .await?;
+            self.write_pointer(message, &own_key).await?;
+            return Ok(existing);
+        }
+        // The same bytes were scanned for the same baseline recently, by these rules: that record stands. It is
+        // never changed (written once); anything else is scanned again and kept for this submission.
+        let shared_key = scan_key(&message.sha256);
+        if let Some(existing) = self.read_record(&shared_key).await?
+            && self.reusable(&existing, message)
+        {
+            self.write_pointer(message, &shared_key).await?;
             return Ok(existing);
         }
         let record = self.scan_message(message).await?;
         self.store_record(message, record).await
+    }
+
+    async fn read_record(&self, key: &str) -> Result<Option<ScanRecord>, ScanError> {
+        Ok(self
+            .store
+            .get_tagged(key)
+            .await?
+            .and_then(|(bytes, _)| serde_json::from_slice::<ScanRecord>(&bytes).ok()))
+    }
+
+    /// Same bytes, same baseline, same rules and scanner, young enough, and a record that was stable.
+    fn reusable(&self, existing: &ScanRecord, message: &ScanMessage) -> bool {
+        let baseline_of = |outcome: &BaselineOutcome| match outcome {
+            BaselineOutcome::None => Some(None),
+            BaselineOutcome::Compared { name, version } => Some(Some((name.clone(), version.clone()))),
+            BaselineOutcome::Unavailable { .. } => None,
+        };
+        let wanted = message.baseline.as_ref().map(|base| (base.name.clone(), base.version.clone()));
+        let age = now_unix().saturating_sub(unix_from_iso(&existing.scanned_at).unwrap_or(0));
+        existing.sha256 == message.sha256
+            && existing.is_stable()
+            && existing.report.ruleset == rules::ruleset()
+            && existing.scanner == self.scanner_version
+            && baseline_of(&existing.baseline) == Some(wanted)
+            && age < SHARED_RECORD_MAX_AGE_SECONDS
     }
 
     /// A record for a message that could not be scanned (the last retry): a human reviews it.
@@ -99,33 +131,40 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
         self.store_record(message, record).await
     }
 
+    /// The record goes under the sha256 when it is stable and none is there; otherwise under the submission. Both
+    /// are written once (`If-None-Match`): a record that exists is read back and stands.
     async fn store_record(
         &self,
         message: &ScanMessage,
         record: ScanRecord,
     ) -> Result<ScanRecord, ScanError> {
-        let key = if record.is_stable() {
-            scan_key(&message.sha256)
-        } else {
-            incomplete_key(&message.id)
-        };
         let bytes = serde_json::to_vec(&record)
             .map_err(|failure| ScanError::Storage(failure.to_string()))?;
-        match self.store.put(&key, bytes, WriteCondition::Absent).await {
-            Ok(()) => {}
-            // Written before (a retry after the pointer failed, or a parallel scan): that one stands.
-            Err(WriteError::Conflict { .. }) => {
-                if let Some((existing, _)) = self.store.get_tagged(&key).await?
-                    && let Ok(existing) = serde_json::from_slice::<ScanRecord>(&existing)
-                {
-                    self.write_pointer(message, &key).await?;
-                    return Ok(existing);
-                }
-            }
-            Err(failure) => return Err(ScanError::Storage(failure.to_string())),
+        let mut keys = Vec::new();
+        if record.is_stable() {
+            keys.push(scan_key(&message.sha256));
         }
-        self.write_pointer(message, &key).await?;
-        Ok(record)
+        keys.push(submission_record_key(&message.id));
+        for key in keys {
+            match self.store.put(&key, bytes.clone(), WriteCondition::Absent).await {
+                Ok(()) => {
+                    self.write_pointer(message, &key).await?;
+                    return Ok(record);
+                }
+                // The shared slot is taken (older, or for another baseline): try the submission's own. The
+                // submission's own is taken: a parallel scan or a retry wrote it, that one stands.
+                Err(WriteError::Conflict { .. }) if key.starts_with("publish/scans/submissions/") => {
+                    if let Some(existing) = self.read_record(&key).await? {
+                        self.write_pointer(message, &key).await?;
+                        return Ok(existing);
+                    }
+                    return Err(ScanError::Storage(format!("{key} exists but cannot be read")));
+                }
+                Err(WriteError::Conflict { .. }) => {}
+                Err(failure) => return Err(ScanError::Storage(failure.to_string())),
+            }
+        }
+        Err(ScanError::Storage("no record key accepted the scan".to_owned()))
     }
 
     async fn write_pointer(
@@ -330,10 +369,11 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
 
     async fn osv_index(&self, manifest: &FeedsManifest) -> Result<Arc<OsvIndex>, String> {
         let entry = manifest
-            .feeds
-            .iter()
-            .find(|entry| entry.key == OSV_INDEX_KEY)
+            .entry(FEED_OSV)
             .ok_or_else(|| "the feed manifest has no advisory index".to_owned())?;
+        if !entry.key.starts_with("scan-feeds/") {
+            return Err(format!("the feed manifest names {}, outside scan-feeds/", entry.key));
+        }
         let mut cache = self.osv_cache.lock().await;
         if let Some((sha, index)) = cache.as_ref()
             && *sha == entry.sha256
@@ -342,7 +382,7 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
         }
         let compressed = self
             .store
-            .get(OSV_INDEX_KEY)
+            .get(&entry.key)
             .await
             .map_err(|failure| failure.to_string())?
             .ok_or_else(|| "the advisory index is not in the feed store".to_owned())?;
@@ -462,37 +502,31 @@ fn validate(message: &ScanMessage) -> Result<(), ScanError> {
 
 /// The state of each feed from the manifest: ClamAV is as old as its oldest database, advisories as the index.
 pub fn feed_states(manifest: &FeedsManifest, now: u64) -> Vec<FeedState> {
-    let state = |name: &str, keys: Vec<String>| {
-        let entries: Vec<_> = keys
+    let state = |name: &str, entry_names: Vec<&str>| {
+        let entries: Vec<_> = entry_names
             .iter()
-            .filter_map(|key| manifest.feeds.iter().find(|entry| &entry.key == key))
+            .filter_map(|wanted| manifest.entry(wanted))
             .collect();
-        let complete = entries.len() == keys.len();
+        let complete = entries.len() == entry_names.len();
         let oldest = entries
             .iter()
             .filter_map(|entry| unix_from_iso(&entry.fetched_at))
             .min();
-        let age = oldest.map(|at| now.saturating_sub(at));
+        // A time in the future (or one that cannot be read) is not a fresh feed.
+        let age = oldest
+            .filter(|at| *at <= now + 300)
+            .map(|at| now.saturating_sub(at));
         FeedState {
             name: name.to_owned(),
-            version: entries
-                .iter()
-                .filter_map(|entry| entry.version.clone())
-                .next(),
+            version: entries.iter().filter_map(|entry| entry.version.clone()).next(),
             fetched_at: oldest.map(crate::clock::iso_from_unix),
             age_seconds: age,
             stale: !complete || age.is_none_or(|age| age > FEED_STALE_SECONDS),
         }
     };
     vec![
-        state(
-            "clamav",
-            CLAMAV_FILES
-                .iter()
-                .map(|file| format!("{CLAMAV_PREFIX}{file}"))
-                .collect(),
-        ),
-        state("osv", vec![OSV_INDEX_KEY.to_owned()]),
+        state("clamav", CLAMAV_FILES.to_vec()),
+        state("osv", vec![FEED_OSV]),
     ]
 }
 
@@ -549,7 +583,7 @@ mod tests {
     use super::*;
     use crate::scan::decision::{Outcome, PublisherFacts, Thresholds, decide};
     use crate::scan::engine::testing::eicar;
-    use crate::scan::record::{CLAMAV_FILES, CLAMAV_PREFIX, FeedEntry, FeedsManifest};
+    use crate::scan::record::{CLAMAV_FILES, FeedEntry, FeedsManifest};
     use crate::scan::rules::testing::{
         Content, Entry, Kind, plugin_archive, plugin_with_manifest, tar_gz,
     };
@@ -603,20 +637,22 @@ mod tests {
         let compressed = gzip(&serde_json::to_vec(index).unwrap());
         let mut feeds = vec![FeedEntry {
             name: "osv-npm".to_owned(),
-            key: OSV_INDEX_KEY.to_owned(),
+            key: "scan-feeds/osv/test-npm.json.gz".to_owned(),
             sha256: sha256_hex(&compressed),
             bytes: compressed.len() as u64,
             version: None,
+            count: None,
             fetched_at: fetched_at.clone(),
         }];
-        store.insert(OSV_INDEX_KEY, compressed);
+        store.insert("scan-feeds/osv/test-npm.json.gz", compressed);
         for file in CLAMAV_FILES {
             feeds.push(FeedEntry {
                 name: file.to_owned(),
-                key: format!("{CLAMAV_PREFIX}{file}"),
+                key: format!("scan-feeds/clamav/test/{file}"),
                 sha256: "0".repeat(64),
                 bytes: 0,
                 version: Some("1".to_owned()),
+                count: None,
                 fetched_at: fetched_at.clone(),
             });
         }
@@ -713,8 +749,13 @@ mod tests {
             .collect()
     }
 
-    fn known_publisher() -> PublisherFacts {
+    /// An approved publisher who announced what the tarball holds.
+    fn known_for(record: &ScanRecord) -> PublisherFacts {
         PublisherFacts {
+            announced: (
+                record.report.plugin.clone().unwrap_or_default(),
+                record.report.version.clone().unwrap_or_default(),
+            ),
             publisher_status: Some("approved".to_owned()),
             same_account: true,
             published_versions: 2,
@@ -748,7 +789,7 @@ mod tests {
         assert!(record.layers.clamav && record.layers.yara && record.layers.osv);
         let decision = decide(
             &record,
-            &known_publisher(),
+            &known_for(&record),
             &Thresholds::default(),
             now_unix(),
         );
@@ -784,7 +825,7 @@ mod tests {
             );
             let decision = decide(
                 &record,
-                &known_publisher(),
+                &known_for(&record),
                 &Thresholds::default(),
                 now_unix(),
             );
@@ -1053,7 +1094,7 @@ mod tests {
         );
         let decision = decide(
             &record,
-            &known_publisher(),
+            &known_for(&record),
             &Thresholds::default(),
             now_unix(),
         );
@@ -1106,7 +1147,7 @@ mod tests {
         assert!(
             decide(
                 &record,
-                &known_publisher(),
+                &known_for(&record),
                 &Thresholds::default(),
                 now_unix()
             )
@@ -1134,7 +1175,7 @@ mod tests {
         ));
         let decision = decide(
             &record,
-            &known_publisher(),
+            &known_for(&record),
             &Thresholds::default(),
             now_unix(),
         );
@@ -1156,13 +1197,13 @@ mod tests {
         let record = run(&store, "stale", &archive, None).await;
         assert!(record.stale_feeds().count() == 2 && !record.is_stable());
         assert!(
-            store.read(&incomplete_key("stale")).is_some(),
+            store.read(&submission_record_key("stale")).is_some(),
             "kept for the submission, not under the sha256"
         );
         assert!(store.read(&scan_key(&record.sha256)).is_none());
         let decision = decide(
             &record,
-            &known_publisher(),
+            &known_for(&record),
             &Thresholds::default(),
             now_unix(),
         );
@@ -1202,7 +1243,7 @@ mod tests {
         assert!(
             !decide(
                 &record,
-                &known_publisher(),
+                &known_for(&record),
                 &Thresholds::default(),
                 now_unix()
             )
@@ -1229,7 +1270,7 @@ mod tests {
         );
         let decision = decide(
             &record,
-            &known_publisher(),
+            &known_for(&record),
             &Thresholds::default(),
             now_unix(),
         );
@@ -1257,7 +1298,7 @@ mod tests {
         assert_eq!(
             decide(
                 &record,
-                &known_publisher(),
+                &known_for(&record),
                 &Thresholds::default(),
                 now_unix()
             )

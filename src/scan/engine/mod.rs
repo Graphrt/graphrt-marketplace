@@ -4,6 +4,7 @@
 pub mod archive;
 pub mod clam;
 pub mod feeds;
+pub mod handler;
 pub mod pipeline;
 pub mod yara;
 

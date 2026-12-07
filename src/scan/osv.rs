@@ -224,7 +224,8 @@ pub struct LockedPackage {
     pub version: String,
 }
 
-/// The shipped packages of a `package-lock.json` v2 or v3 (`packages`), without `dev` ones and links.
+/// The packages of a `package-lock.json` v2 or v3 (`packages`), links apart. The `dev` flag is written by the
+/// publisher and `npm ci` installs those packages too, so they are all matched.
 pub fn locked_packages(lockfile: &[u8]) -> Result<Vec<LockedPackage>, String> {
     let value: Value = serde_json::from_slice(lockfile).map_err(|failure| failure.to_string())?;
     let Some(packages) = value.get("packages").and_then(Value::as_object) else {
@@ -233,9 +234,6 @@ pub fn locked_packages(lockfile: &[u8]) -> Result<Vec<LockedPackage>, String> {
     let mut found = Vec::new();
     for (path, entry) in packages {
         if path.is_empty() || entry.get("link").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        if entry.get("dev").and_then(Value::as_bool) == Some(true) {
             continue;
         }
         let name = entry
@@ -405,7 +403,7 @@ mod tests {
             .iter()
             .map(|package| format!("{}@{}", package.name, package.version))
             .collect();
-        assert_eq!(names, ["@s/c@4.0.0", "a@1.0.0", "b@2.0.0"]);
+        assert_eq!(names, ["@s/c@4.0.0", "a@1.0.0", "b@2.0.0", "dev-only@3.0.0"], "dev packages are installed too");
         assert!(locked_packages(b"{\"lockfileVersion\": 1, \"dependencies\": {}}").is_err());
         assert!(locked_packages(b"not json").is_err());
     }

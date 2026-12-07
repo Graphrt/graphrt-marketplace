@@ -42,6 +42,8 @@ impl Default for Thresholds {
 /// What the marketplace knows about who submitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublisherFacts {
+    /// The plugin name and version the publisher announced for this submission, to be found in the tarball.
+    pub announced: (String, String),
     /// `approved` once Graphrt merged a first version of this publisher.
     pub publisher_status: Option<String>,
     /// The account that owns the publisher slug is the account that submitted.
@@ -99,6 +101,9 @@ pub struct ScanSummary {
     pub findings: Vec<Finding>,
     pub permissions: PermissionsSummary,
     pub decision: Decision,
+    /// Made without a scan record (the scan did not finish in time): a record that arrives later replaces it.
+    #[serde(default)]
+    pub provisional: bool,
     /// Shadow mode: the decision is recorded and a rejection is acted on, nothing is published by it.
     pub shadow: bool,
 }
@@ -113,7 +118,12 @@ pub struct PermissionsSummary {
 
 const SUMMARY_FINDINGS: usize = 100;
 
-pub fn summarize(record: &ScanRecord, record_key: &str, decision: Decision) -> ScanSummary {
+pub fn summarize(
+    record: &ScanRecord,
+    record_key: &str,
+    decision: Decision,
+    provisional: bool,
+) -> ScanSummary {
     ScanSummary {
         sha256: record.sha256.clone(),
         record_key: record_key.to_owned(),
@@ -135,6 +145,7 @@ pub fn summarize(record: &ScanRecord, record_key: &str, decision: Decision) -> S
             added: record.report.permissions_added.clone(),
         },
         decision,
+        provisional,
         shadow: true,
     }
 }
@@ -195,6 +206,29 @@ pub fn decide(
             auto_eligible: false,
             reasons,
         };
+    }
+
+    // 1b. The tarball must be the plugin the publisher announced: names, claims and the baseline all follow the
+    // announced name, so bytes of another plugin would pass them.
+    let (name, version) = &facts.announced;
+    match (&record.report.plugin, &record.report.version) {
+        (Some(found), Some(found_version)) if found != name || found_version != version => {
+            return Decision {
+                outcome: Outcome::Rejected,
+                auto_eligible: false,
+                reasons: vec![reason(
+                    1,
+                    "submission.mismatch",
+                    format!("announced {name} {version}, but the tarball holds {found} {found_version}"),
+                )],
+            };
+        }
+        (Some(_), Some(_)) => {}
+        _ => reasons.push(reason(
+            2,
+            "submission.unverified",
+            "the plugin name and version in the tarball could not be read",
+        )),
     }
 
     // 2. Fail closed: not knowing is a human's job.
@@ -342,6 +376,7 @@ mod tests {
 
     fn known() -> PublisherFacts {
         PublisherFacts {
+            announced: ("acme-crm".to_owned(), "1.0.0".to_owned()),
             publisher_status: Some("approved".to_owned()),
             same_account: true,
             published_versions: 3,
