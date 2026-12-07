@@ -176,6 +176,17 @@ pub fn note_for(summary: &ScanSummary) -> String {
                 .collect(),
         ),
     };
+    // A rejection that is not a finding of the scan (the tarball is not the announced plugin) names its reasons.
+    let items = if items.is_empty() {
+        summary
+            .decision
+            .reasons
+            .iter()
+            .map(|reason| format!("{} ({})", reason.code, reason.detail))
+            .collect()
+    } else {
+        items
+    };
     let mut unique: Vec<String> = Vec::new();
     for item in items {
         if !unique.contains(&item) {
@@ -219,7 +230,9 @@ pub fn decide(
                 reasons: vec![reason(
                     1,
                     "submission.mismatch",
-                    format!("announced {name} {version}, but the tarball holds {found} {found_version}"),
+                    format!(
+                        "announced {name} {version}, but the tarball holds {found} {found_version}"
+                    ),
                 )],
             };
         }

@@ -53,6 +53,8 @@ pub struct Pipeline<S, M> {
     pub yara: YaraEngine,
     pub work_root: PathBuf,
     pub scanner_version: String,
+    /// Total time the YARA rules may take over the files of one plugin.
+    pub yara_budget: std::time::Duration,
     osv_cache: Mutex<Option<(String, Arc<OsvIndex>)>>,
 }
 
@@ -70,6 +72,7 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
             yara,
             work_root,
             scanner_version,
+            yara_budget: std::time::Duration::from_secs(120),
             osv_cache: Mutex::new(None),
         }
     }
@@ -110,10 +113,15 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
     fn reusable(&self, existing: &ScanRecord, message: &ScanMessage) -> bool {
         let baseline_of = |outcome: &BaselineOutcome| match outcome {
             BaselineOutcome::None => Some(None),
-            BaselineOutcome::Compared { name, version } => Some(Some((name.clone(), version.clone()))),
+            BaselineOutcome::Compared { name, version } => {
+                Some(Some((name.clone(), version.clone())))
+            }
             BaselineOutcome::Unavailable { .. } => None,
         };
-        let wanted = message.baseline.as_ref().map(|base| (base.name.clone(), base.version.clone()));
+        let wanted = message
+            .baseline
+            .as_ref()
+            .map(|base| (base.name.clone(), base.version.clone()));
         let age = now_unix().saturating_sub(unix_from_iso(&existing.scanned_at).unwrap_or(0));
         existing.sha256 == message.sha256
             && existing.is_stable()
@@ -146,25 +154,35 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
         }
         keys.push(submission_record_key(&message.id));
         for key in keys {
-            match self.store.put(&key, bytes.clone(), WriteCondition::Absent).await {
+            match self
+                .store
+                .put(&key, bytes.clone(), WriteCondition::Absent)
+                .await
+            {
                 Ok(()) => {
                     self.write_pointer(message, &key).await?;
                     return Ok(record);
                 }
                 // The shared slot is taken (older, or for another baseline): try the submission's own. The
                 // submission's own is taken: a parallel scan or a retry wrote it, that one stands.
-                Err(WriteError::Conflict { .. }) if key.starts_with("publish/scans/submissions/") => {
+                Err(WriteError::Conflict { .. })
+                    if key.starts_with("publish/scans/submissions/") =>
+                {
                     if let Some(existing) = self.read_record(&key).await? {
                         self.write_pointer(message, &key).await?;
                         return Ok(existing);
                     }
-                    return Err(ScanError::Storage(format!("{key} exists but cannot be read")));
+                    return Err(ScanError::Storage(format!(
+                        "{key} exists but cannot be read"
+                    )));
                 }
                 Err(WriteError::Conflict { .. }) => {}
                 Err(failure) => return Err(ScanError::Storage(failure.to_string())),
             }
         }
-        Err(ScanError::Storage("no record key accepted the scan".to_owned()))
+        Err(ScanError::Storage(
+            "no record key accepted the scan".to_owned(),
+        ))
     }
 
     async fn write_pointer(
@@ -297,7 +315,15 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
         notes: &mut Vec<String>,
     ) -> Layers {
         let mut yara_ran = true;
+        let yara_started = std::time::Instant::now();
         for (path, data) in files {
+            // One bound for all files, below the function's own timeout, so a plugin of many slow files ends in a
+            // record that says so and not in a killed invocation.
+            if yara_started.elapsed() > self.yara_budget {
+                yara_ran = false;
+                notes.push("the YARA rules did not finish within their time budget".to_owned());
+                break;
+            }
             match self.yara.scan(path, data) {
                 Ok(found) => findings.extend(found),
                 Err(why) => {
@@ -372,7 +398,10 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
             .entry(FEED_OSV)
             .ok_or_else(|| "the feed manifest has no advisory index".to_owned())?;
         if !entry.key.starts_with("scan-feeds/") {
-            return Err(format!("the feed manifest names {}, outside scan-feeds/", entry.key));
+            return Err(format!(
+                "the feed manifest names {}, outside scan-feeds/",
+                entry.key
+            ));
         }
         let mut cache = self.osv_cache.lock().await;
         if let Some((sha, index)) = cache.as_ref()
@@ -518,7 +547,10 @@ pub fn feed_states(manifest: &FeedsManifest, now: u64) -> Vec<FeedState> {
             .map(|at| now.saturating_sub(at));
         FeedState {
             name: name.to_owned(),
-            version: entries.iter().filter_map(|entry| entry.version.clone()).next(),
+            version: entries
+                .iter()
+                .filter_map(|entry| entry.version.clone())
+                .next(),
             fetched_at: oldest.map(crate::clock::iso_from_unix),
             age_seconds: age,
             stale: !complete || age.is_none_or(|age| age > FEED_STALE_SECONDS),
@@ -1371,5 +1403,221 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    // ---- Regression tests of the independent review of PR 7 (review-pr7-security.md) ----
+
+    fn lock_with_dev(entries: &[(&str, &str, bool)]) -> String {
+        let mut packages = serde_json::Map::new();
+        packages.insert(
+            String::new(),
+            serde_json::json!({"name": "p", "version": "1.0.0"}),
+        );
+        for (name, version, dev) in entries {
+            let mut entry = serde_json::json!({
+                "version": version,
+                "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"),
+                "integrity": format!("sha512-{}", "A".repeat(86)),
+            });
+            if *dev {
+                entry["dev"] = serde_json::json!(true);
+            }
+            packages.insert(format!("node_modules/{name}"), entry);
+        }
+        serde_json::json!({"lockfileVersion": 3, "packages": packages}).to_string()
+    }
+
+    #[tokio::test]
+    async fn finding_1_a_dev_flag_does_not_hide_a_malicious_package() {
+        let store = fresh_store();
+        let package =
+            r#"{"name":"devious","version":"1.0.0","dependencies":{"node-ipc":"10.1.1"}}"#;
+        let lock = lock_with_dev(&[("node-ipc", "10.1.1", true)]);
+        let archive = plugin_archive(
+            "devious",
+            &[("package.json", package), ("package-lock.json", &lock)],
+        );
+        let record = run(&store, "dev-mal", &archive, None).await;
+        assert_eq!(
+            record.verdict(),
+            Verdict::Reject,
+            "{:?}",
+            record.report.findings
+        );
+        assert!(codes(&record).contains(&"deps.malicious".to_owned()));
+        // The same with the flag the other way round gives the same answer.
+        let lock = lock_with_dev(&[("node-ipc", "10.1.1", false)]);
+        let archive = plugin_archive(
+            "devious",
+            &[("package.json", package), ("package-lock.json", &lock)],
+        );
+        assert_eq!(
+            run(&store, "nodev-mal", &archive, None).await.verdict(),
+            Verdict::Reject
+        );
+    }
+
+    fn base_with_manifest_version(version: &str) -> Vec<u8> {
+        let mut manifest = crate::scan::rules::testing::manifest("acme-crm");
+        manifest["version"] = serde_json::json!(version);
+        plugin_with_manifest("acme-crm", manifest, &[])
+    }
+
+    #[tokio::test]
+    async fn finding_4_a_stable_record_is_not_used_for_another_baseline_or_after_it_is_old() {
+        let store = fresh_store();
+        let archive = plugin_archive("acme-crm", &[]);
+        let first = run(&store, "s1", &archive, None).await;
+        assert_eq!(first.baseline, BaselineOutcome::None);
+        let shared = store.read(&scan_key(&first.sha256)).unwrap();
+
+        // Another submission of the same bytes that has a baseline is scanned against it, and keeps its own record.
+        store.insert(
+            "blobs/tarballs/acme-crm-0.9.0.tar.gz",
+            base_with_manifest_version("0.9.0"),
+        );
+        let base = BaselineRef {
+            name: "acme-crm".to_owned(),
+            version: "0.9.0".to_owned(),
+        };
+        let second = run(&store, "s2", &archive, Some(base)).await;
+        assert_eq!(second.submission, "s2");
+        assert!(
+            matches!(second.baseline, BaselineOutcome::Compared { .. }),
+            "{:?}",
+            second.baseline
+        );
+        assert_eq!(
+            store.read(&scan_key(&first.sha256)).unwrap(),
+            shared,
+            "the shared record is never changed"
+        );
+        let pointer: ScanPointer =
+            serde_json::from_slice(&store.read(&pointer_key("s2")).unwrap()).unwrap();
+        assert_eq!(pointer.record_key, submission_record_key("s2"));
+
+        // The same baseline again does use the shared record.
+        let third = run(&store, "s3", &archive, None).await;
+        assert_eq!(third.submission, "s1");
+
+        // A record older than the limit is scanned again (the feeds know more by now).
+        let mut old: ScanRecord = serde_json::from_slice(&shared).unwrap();
+        old.scanned_at =
+            crate::clock::iso_from_unix(now_unix() - SHARED_RECORD_MAX_AGE_SECONDS - 60);
+        store.insert(&scan_key(&first.sha256), serde_json::to_vec(&old).unwrap());
+        let fourth = run(&store, "s4", &archive, None).await;
+        assert_eq!(fourth.submission, "s4");
+        // So is one made by other rules or another scanner.
+        let mut other: ScanRecord = serde_json::from_slice(&shared).unwrap();
+        other.report.ruleset = "plugin-scan/0".to_owned();
+        store.insert(
+            &scan_key(&first.sha256),
+            serde_json::to_vec(&other).unwrap(),
+        );
+        assert_eq!(run(&store, "s5", &archive, None).await.submission, "s5");
+    }
+
+    #[tokio::test]
+    async fn finding_8_a_duplicate_message_uses_the_record_of_the_submission() {
+        let store = SharedMemoryStore::default();
+        seed_feeds(&store, &advisories(), 3 * 86_400); // stale: nothing is stable
+        let archive = plugin_archive("acme-crm", &[]);
+        let first = run(&store, "dup", &archive, None).await;
+        assert!(!first.is_stable());
+        let stored = store.read(&submission_record_key("dup")).unwrap();
+        let again = run(&store, "dup", &archive, None).await;
+        assert_eq!(again.scanned_at, first.scanned_at, "not scanned again");
+        assert_eq!(store.read(&submission_record_key("dup")).unwrap(), stored);
+    }
+
+    #[tokio::test]
+    async fn finding_9_yara_has_a_budget_for_all_files() {
+        let store = fresh_store();
+        let archive = plugin_archive(
+            "acme-crm",
+            &[
+                ("a.mjs", "export const a = 1;\n"),
+                ("b.mjs", "export const b = 2;\n"),
+            ],
+        );
+        store.insert(&upload_key("slow"), archive.clone());
+        let mut pipeline = pipeline(&store);
+        pipeline.yara_budget = std::time::Duration::ZERO;
+        let message = ScanMessage {
+            id: "slow".to_owned(),
+            sha256: sha256_hex(&archive),
+            baseline: None,
+            enqueued_at: String::new(),
+        };
+        let record = pipeline.process(&message).await.unwrap();
+        assert!(!record.layers.yara);
+        assert!(
+            record
+                .failure
+                .as_deref()
+                .is_some_and(|why| why.contains("time budget"))
+        );
+        assert_ne!(record.verdict(), Verdict::Clean);
+    }
+
+    #[test]
+    fn finding_6_a_feed_dated_in_the_future_is_stale() {
+        let now = now_unix();
+        let manifest = |at: u64| FeedsManifest {
+            schema: FEEDS_SCHEMA.to_owned(),
+            updated_at: String::new(),
+            feeds: ["main.cvd", "daily.cvd", "bytecode.cvd", "osv-npm"]
+                .iter()
+                .map(|name| FeedEntry {
+                    name: (*name).to_owned(),
+                    key: format!("scan-feeds/{name}"),
+                    sha256: "0".repeat(64),
+                    bytes: 1,
+                    version: None,
+                    count: None,
+                    fetched_at: crate::clock::iso_from_unix(at),
+                })
+                .collect(),
+        };
+        assert!(
+            feed_states(&manifest(now - 60), now)
+                .iter()
+                .all(|feed| !feed.stale)
+        );
+        assert!(
+            feed_states(&manifest(now + 86_400 * 30), now)
+                .iter()
+                .all(|feed| feed.stale)
+        );
+        assert!(
+            feed_states(&manifest(now - 49 * 3600), now)
+                .iter()
+                .all(|feed| feed.stale)
+        );
+    }
+
+    #[tokio::test]
+    async fn finding_6_a_manifest_that_names_a_key_outside_the_feeds_is_not_followed() {
+        let store = fresh_store();
+        let mut manifest: FeedsManifest =
+            serde_json::from_slice(&store.read(FEEDS_MANIFEST_KEY).unwrap()).unwrap();
+        for entry in &mut manifest.feeds {
+            entry.key = format!("publish/uploads/{}", entry.name);
+        }
+        store.insert(FEEDS_MANIFEST_KEY, serde_json::to_vec(&manifest).unwrap());
+        let package = r#"{"name":"deppy","version":"1.0.0","dependencies":{"minimist":"1.2.5"}}"#;
+        let lock = lock_with_dev(&[("minimist", "1.2.5", false)]);
+        let record = run(
+            &store,
+            "badkey",
+            &plugin_archive(
+                "deppy",
+                &[("package.json", package), ("package-lock.json", &lock)],
+            ),
+            None,
+        )
+        .await;
+        assert!(!record.layers.osv, "{:?}", record.failure);
+        assert_ne!(record.verdict(), Verdict::Clean);
     }
 }

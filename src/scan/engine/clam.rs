@@ -63,7 +63,9 @@ impl MalwareEngine for ClamScanner {
                 .ok_or_else(|| format!("the feed manifest has no {file}"))?;
             let key = entry.key.clone();
             if !key.starts_with("scan-feeds/") {
-                return Err(format!("the feed manifest names {key}, outside scan-feeds/"));
+                return Err(format!(
+                    "the feed manifest names {key}, outside scan-feeds/"
+                ));
             }
             let target = self.database_dir.join(file);
             if let Ok(existing) = tokio::fs::read(&target).await
@@ -122,6 +124,7 @@ impl ClamScanner {
                 "--infected",
                 "--stdout",
                 "--alert-exceeds-max=yes",
+                "--alert-encrypted=yes",
                 "--detect-pua=no",
                 "--max-files=20000",
                 "--max-recursion=12",
@@ -172,20 +175,26 @@ fn parse(output: &str, directory: &Path, files: &[(String, Vec<u8>)]) -> Vec<Fin
             .and_then(|index| index.parse::<usize>().ok())
             .and_then(|index| files.get(index))
             .map(|(path, _)| path.as_str());
-        let finding =
-            if signature.starts_with("Heuristics.Limits.") || signature.contains("Exceeds") {
-                Finding::new(
-                    "malware.incomplete",
-                    Class::Review,
-                    format!("ClamAV did not scan all of it ({signature})"),
-                )
-            } else {
-                Finding::new(
-                    "malware.signature",
-                    Class::Block,
-                    format!("ClamAV signature {signature}"),
-                )
-            };
+        let finding = if signature.starts_with("Heuristics.Encrypted.") {
+            // An encrypted file inside the plugin cannot be looked into: a person decides.
+            Finding::new(
+                "malware.encrypted",
+                Class::Review,
+                format!("an encrypted file ClamAV could not open ({signature})"),
+            )
+        } else if signature.starts_with("Heuristics.Limits.") {
+            Finding::new(
+                "malware.incomplete",
+                Class::Review,
+                format!("ClamAV did not scan all of it ({signature})"),
+            )
+        } else {
+            Finding::new(
+                "malware.signature",
+                Class::Block,
+                format!("ClamAV signature {signature}"),
+            )
+        };
         findings.push(match plugin_path {
             Some(plugin_path) => finding.at(plugin_path, None),
             None => finding,
@@ -227,6 +236,25 @@ mod tests {
         assert_eq!(
             found[2].file, None,
             "an index outside the list names no plugin file"
+        );
+    }
+
+    #[test]
+    fn encrypted_files_are_reviewed_and_only_limits_are_incomplete() {
+        let files = vec![
+            ("secret.zip".to_owned(), vec![]),
+            ("a.js".to_owned(), vec![]),
+        ];
+        let output = "/w/files/0: Heuristics.Encrypted.Zip FOUND\n/w/files/1: Js.Trojan.ExceedsDetection-1 FOUND\n";
+        let found = parse(output, Path::new("/w/files"), &files);
+        assert_eq!(
+            (found[0].code.as_str(), found[0].class),
+            ("malware.encrypted", Class::Review)
+        );
+        // A real detection whose name holds the word is still a detection, not an incomplete scan.
+        assert_eq!(
+            (found[1].code.as_str(), found[1].class),
+            ("malware.signature", Class::Block)
         );
     }
 

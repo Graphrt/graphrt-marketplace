@@ -40,12 +40,14 @@ async fn main() -> Result<(), Error> {
         return local(&arguments).await;
     }
 
-    let bucket = std::env::var("MARKETPLACE_BUCKET").map_err(|_| "MARKETPLACE_BUCKET is not set")?;
+    let bucket =
+        std::env::var("MARKETPLACE_BUCKET").map_err(|_| "MARKETPLACE_BUCKET is not set")?;
     let prefix = std::env::var("MARKETPLACE_PREFIX").unwrap_or_else(|_| "v1/".to_owned());
     let config = aws_config::load_from_env().await;
     let store = S3Store::new(aws_sdk_s3::Client::new(&config), bucket, prefix);
     let malware = ClamScanner {
-        binary: std::env::var("CLAMSCAN").map_or_else(|_| PathBuf::from("/usr/bin/clamscan"), PathBuf::from),
+        binary: std::env::var("CLAMSCAN")
+            .map_or_else(|_| PathBuf::from("/usr/bin/clamscan"), PathBuf::from),
         database_dir: PathBuf::from("/tmp/clamav"),
     };
     let pipeline = Arc::new(Pipeline::new(
@@ -63,7 +65,9 @@ async fn main() -> Result<(), Error> {
                 .deadline()
                 .duration_since(std::time::SystemTime::now())
                 .unwrap_or(Duration::from_secs(60));
-            handle_sqs(&pipeline, event.payload, time_left).await.map_err(Error::from)
+            handle_sqs(&pipeline, event.payload, time_left)
+                .await
+                .map_err(Error::from)
         }
     }))
     .await
@@ -90,8 +94,11 @@ async fn local(arguments: &[String]) -> Result<(), Error> {
         Some(index) => std::fs::read(&index)?,
         None => {
             use std::io::Write;
-            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            encoder.write_all(&serde_json::to_vec(&graphrt_marketplace::scan::osv::OsvIndex::default())?)?;
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(&serde_json::to_vec(
+                &graphrt_marketplace::scan::osv::OsvIndex::default(),
+            )?)?;
             encoder.finish()?
         }
     };
@@ -122,14 +129,20 @@ async fn local(arguments: &[String]) -> Result<(), Error> {
         fetched_at: now.clone(),
     });
     store.insert(osv_key, compressed);
-    let manifest = FeedsManifest { schema: FEEDS_SCHEMA.to_owned(), updated_at: now, feeds };
+    let manifest = FeedsManifest {
+        schema: FEEDS_SCHEMA.to_owned(),
+        updated_at: now,
+        feeds,
+    };
     store.insert("scan-feeds/manifest.json", serde_json::to_vec(&manifest)?);
 
     let prepared = std::env::temp_dir().join("clamav-prepared");
     let pipeline = Pipeline::new(
         store,
         ClamScanner {
-            binary: PathBuf::from(std::env::var("CLAMSCAN").unwrap_or_else(|_| "clamscan".to_owned())),
+            binary: PathBuf::from(
+                std::env::var("CLAMSCAN").unwrap_or_else(|_| "clamscan".to_owned()),
+            ),
             database_dir: prepared,
         },
         YaraEngine::new()?,
@@ -143,7 +156,10 @@ async fn local(arguments: &[String]) -> Result<(), Error> {
         baseline: None,
         enqueued_at: graphrt_marketplace::clock::now_iso(),
     };
-    let record = pipeline.process(&message).await.map_err(|failure| failure.to_string())?;
+    let record = pipeline
+        .process(&message)
+        .await
+        .map_err(|failure| failure.to_string())?;
     println!("{}", serde_json::to_string_pretty(&record)?);
     eprintln!("scan took {:.1}s", started.elapsed().as_secs_f64());
     Ok(())

@@ -34,7 +34,7 @@ env:
   AWS_ROLE_ARN: arn:aws:iam::389831884942:role/gha-deploy-graphrt-marketplace
   CFN_EXEC_ROLE_ARN: arn:aws:iam::389831884942:role/graphrt-marketplace-cfn-exec
   ARTIFACTS_BUCKET: graphrt-marketplace-artifacts-389831884942
-  # The scanner and feeds image (one image, tag = the version; the repository's tags are immutable).
+  # The scanner and feeds image (one image, tag = <version>-<commit>; the repository's tags are immutable).
   SCANNER_REPOSITORY: 389831884942.dkr.ecr.ap-southeast-1.amazonaws.com/graphrt-marketplace-scanner
 
 jobs:
@@ -98,22 +98,25 @@ jobs:
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      # The scanner function is a container image: it must be in ECR before the stack is created or updated. The
-      # tags are immutable, so a version already pushed is kept (a change of the image needs a version bump).
+      # The scanner function is a container image: it must be in ECR before the stack is created or updated. The tag
+      # holds the commit, so a change of the rules or the binary without a version bump is a new image and is
+      # deployed (the repository's tags are immutable, the same commit is pushed once).
       - uses: aws-actions/amazon-ecr-login@v2
       - name: Push the scanner image
         id: image
         env:
           VERSION: ${{ needs.plan.outputs.version }}
+          COMMIT: ${{ needs.plan.outputs.ref }}
         run: |
           set -euo pipefail
-          if aws ecr describe-images --repository-name graphrt-marketplace-scanner --image-ids "imageTag=$VERSION" >/dev/null 2>&1; then
-            echo "$SCANNER_REPOSITORY:$VERSION is already in ECR"
+          tag="$VERSION-${COMMIT:0:12}"
+          if aws ecr describe-images --repository-name graphrt-marketplace-scanner --image-ids "imageTag=$tag" >/dev/null 2>&1; then
+            echo "$SCANNER_REPOSITORY:$tag is already in ECR"
           else
-            docker build --platform linux/amd64 --provenance=false -t "$SCANNER_REPOSITORY:$VERSION" container
-            docker push "$SCANNER_REPOSITORY:$VERSION"
+            docker build --platform linux/amd64 --provenance=false -t "$SCANNER_REPOSITORY:$tag" container
+            docker push "$SCANNER_REPOSITORY:$tag"
           fi
-          echo "uri=$SCANNER_REPOSITORY:$VERSION" >> "$GITHUB_OUTPUT"
+          echo "uri=$SCANNER_REPOSITORY:$tag" >> "$GITHUB_OUTPUT"
 
       # CloudFront needs the certificate in us-east-1. It is requested once (DNS validation); until it is ISSUED
       # (the validation CNAME is on Cloudflare) the stack serves only the CloudFront domain.

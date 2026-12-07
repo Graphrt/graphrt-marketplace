@@ -403,7 +403,11 @@ mod tests {
             .iter()
             .map(|package| format!("{}@{}", package.name, package.version))
             .collect();
-        assert_eq!(names, ["@s/c@4.0.0", "a@1.0.0", "b@2.0.0", "dev-only@3.0.0"], "dev packages are installed too");
+        assert_eq!(
+            names,
+            ["@s/c@4.0.0", "a@1.0.0", "b@2.0.0", "dev-only@3.0.0"],
+            "dev packages are installed too"
+        );
         assert!(locked_packages(b"{\"lockfileVersion\": 1, \"dependencies\": {}}").is_err());
         assert!(locked_packages(b"not json").is_err());
     }

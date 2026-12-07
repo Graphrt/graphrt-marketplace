@@ -126,7 +126,10 @@ pub async fn reconcile_submission<S: PublishStore, A: AuditSink>(
     let Some((submission, etag)) = read::<S, Submission>(store, &submission_key(id)).await? else {
         return Ok(Reconciled::Skipped);
     };
-    let provisional_before = submission.scan.as_ref().is_some_and(|scan| scan.provisional);
+    let provisional_before = submission
+        .scan
+        .as_ref()
+        .is_some_and(|scan| scan.provisional);
     let open = match submission.status {
         Status::Scanning => true,
         Status::Pending | Status::InReview => provisional_before,
@@ -140,19 +143,30 @@ pub async fn reconcile_submission<S: PublishStore, A: AuditSink>(
         Some((record, key)) => (record, key, false),
         None if provisional_before => return Ok(Reconciled::Waiting),
         None => {
-            let waited = now_unix.saturating_sub(unix_from_iso(&submission.updated_at).unwrap_or(now_unix));
+            let waited =
+                now_unix.saturating_sub(unix_from_iso(&submission.updated_at).unwrap_or(now_unix));
             if waited < STUCK_AFTER_SECONDS {
                 return Ok(Reconciled::Waiting);
             }
             let why = "the scan did not finish; a human reviews it";
-            let record = ScanRecord::failed(&submission.sha256, id, "none", why, Vec::<FeedState>::new(), Layers::default());
+            let record = ScanRecord::failed(
+                &submission.sha256,
+                id,
+                "none",
+                why,
+                Vec::<FeedState>::new(),
+                Layers::default(),
+            );
             (record, String::new(), true)
         }
     };
 
-    let publisher = read::<S, Publisher>(store, &format!("publish/publishers/{}.json", submission.publisher))
-        .await?
-        .map(|(publisher, _)| publisher);
+    let publisher = read::<S, Publisher>(
+        store,
+        &format!("publish/publishers/{}.json", submission.publisher),
+    )
+    .await?
+    .map(|(publisher, _)| publisher);
     let facts = publisher_facts(snapshot, publisher.as_ref(), &submission);
     let decision: Decision = decide(&record, &facts, thresholds, now_unix);
     let summary = summarize(&record, &record_key, decision, provisional);
@@ -178,8 +192,12 @@ pub async fn reconcile_submission<S: PublishStore, A: AuditSink>(
         scan: Some(summary.clone()),
         ..submission
     };
-    let bytes = serde_json::to_vec(&decided).map_err(|failure| ReconcileError::Storage(failure.to_string()))?;
-    match store.put(&submission_key(id), bytes, WriteCondition::Matches(etag)).await {
+    let bytes = serde_json::to_vec(&decided)
+        .map_err(|failure| ReconcileError::Storage(failure.to_string()))?;
+    match store
+        .put(&submission_key(id), bytes, WriteCondition::Matches(etag))
+        .await
+    {
         Ok(()) => {}
         Err(WriteError::Conflict { .. }) => return Err(ReconcileError::Conflict),
         Err(failure) => return Err(ReconcileError::Storage(failure.to_string())),
@@ -220,7 +238,12 @@ pub async fn reconcile_submission<S: PublishStore, A: AuditSink>(
         "status": decided.status,
     });
     let mut decision_event = completed.clone();
-    decision_event.kind = if rejected { "decision.rejected" } else { "decision.review" }.to_owned();
+    decision_event.kind = if rejected {
+        "decision.rejected"
+    } else {
+        "decision.review"
+    }
+    .to_owned();
     decision_event.detail = serde_json::json!({
         "auto_eligible": summary.decision.auto_eligible,
         "reasons": summary.decision.reasons,
@@ -281,7 +304,8 @@ async fn edit_index<S: PublishStore>(
             None => (SweepIndex::default(), WriteCondition::Absent),
         };
         change(&mut index);
-        let bytes = serde_json::to_vec(&index).map_err(|failure| ReconcileError::Storage(failure.to_string()))?;
+        let bytes = serde_json::to_vec(&index)
+            .map_err(|failure| ReconcileError::Storage(failure.to_string()))?;
         match store.put(SWEEP_KEY, bytes, condition).await {
             Ok(()) => return Ok(()),
             Err(WriteError::Conflict { .. }) => {}
@@ -292,10 +316,17 @@ async fn edit_index<S: PublishStore>(
 }
 
 /// Puts a submission on the list (when it is queued for the scan).
-pub async fn watch<S: PublishStore>(store: &S, id: &str, now_unix: u64) -> Result<(), ReconcileError> {
+pub async fn watch<S: PublishStore>(
+    store: &S,
+    id: &str,
+    now_unix: u64,
+) -> Result<(), ReconcileError> {
     edit_index(store, |index| {
         if !index.entries.iter().any(|entry| entry.id == id) {
-            index.entries.push(SweepEntry { id: id.to_owned(), since: now_unix });
+            index.entries.push(SweepEntry {
+                id: id.to_owned(),
+                since: now_unix,
+            });
         }
     })
     .await
@@ -330,12 +361,17 @@ pub async fn sweep<S: PublishStore, A: AuditSink>(
         match reconcile_submission(store, audit, snapshot, thresholds, &entry.id, now_unix).await {
             Ok(Reconciled::Updated(submission)) => {
                 report.decided += 1;
-                let provisional = submission.scan.as_ref().is_some_and(|scan| scan.provisional);
+                let provisional = submission
+                    .scan
+                    .as_ref()
+                    .is_some_and(|scan| scan.provisional);
                 if !provisional || age > PROVISIONAL_WATCH_SECONDS {
                     done.push(entry.id.clone());
                 }
             }
-            Ok(Reconciled::Waiting) if age > PROVISIONAL_WATCH_SECONDS => done.push(entry.id.clone()),
+            Ok(Reconciled::Waiting) if age > PROVISIONAL_WATCH_SECONDS => {
+                done.push(entry.id.clone())
+            }
             Ok(Reconciled::Waiting) => {}
             Ok(Reconciled::Skipped) => done.push(entry.id.clone()),
             Err(failure) => report.errors.push(format!("{}: {failure}", entry.id)),
@@ -344,7 +380,10 @@ pub async fn sweep<S: PublishStore, A: AuditSink>(
     report.dropped = done.len();
     report.kept = report.checked - done.len();
     if !done.is_empty() {
-        edit_index(store, |index| index.entries.retain(|entry| !done.contains(&entry.id))).await?;
+        edit_index(store, |index| {
+            index.entries.retain(|entry| !done.contains(&entry.id))
+        })
+        .await?;
     }
     Ok(report)
 }
@@ -355,8 +394,12 @@ pub fn submission_id<'a>(prefix: &str, key: &'a str) -> Option<&'a str> {
         .strip_prefix(prefix)?
         .strip_prefix("publish/scans/by-submission/")?
         .strip_suffix(".json")?;
-    (!id.is_empty() && id.len() <= 40 && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
-        .then_some(id)
+    (!id.is_empty()
+        && id.len() <= 40
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+    .then_some(id)
 }
 
 /// What the reconcile function does with an event: an S3 notification of a scan pointer reconciles that
@@ -375,13 +418,17 @@ pub async fn handle_event<S: PublishStore, A: AuditSink>(
     match event.get("Records").and_then(serde_json::Value::as_array) {
         Some(records) => {
             for record in records {
-                let key = record.pointer("/s3/object/key").and_then(serde_json::Value::as_str);
+                let key = record
+                    .pointer("/s3/object/key")
+                    .and_then(serde_json::Value::as_str);
                 let Some(id) = key.and_then(|key| submission_id(prefix, key)) else {
                     tracing::warn!(?key, "not a scan pointer; ignored");
                     continue;
                 };
                 match reconcile_submission(store, audit, snapshot, thresholds, id, now_unix).await {
-                    Ok(done) => tracing::info!(submission = id, result = ?std::mem::discriminant(&done), "reconciled"),
+                    Ok(done) => {
+                        tracing::info!(submission = id, result = ?std::mem::discriminant(&done), "reconciled")
+                    }
                     Err(failure) => failures.push(format!("{id}: {failure}")),
                 }
             }
@@ -394,7 +441,11 @@ pub async fn handle_event<S: PublishStore, A: AuditSink>(
             Err(failure) => failures.push(format!("sweep: {failure}")),
         },
     }
-    if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
 }
 
 #[cfg(test)]
@@ -402,7 +453,9 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use crate::audit::MemoryAudit;
-    use crate::scan::record::{BaselineOutcome, Layers as RecordLayers, SCAN_SCHEMA, pointer_key, scan_key};
+    use crate::scan::record::{
+        BaselineOutcome, Layers as RecordLayers, SCAN_SCHEMA, pointer_key, scan_key,
+    };
     use crate::scan::rules::{Class, Finding, ScanReport, Verdict};
     use crate::store::SharedMemoryStore;
 
@@ -654,6 +707,386 @@ mod tests {
                 nobody.publisher_status
             ),
             (0, false, None)
+        );
+    }
+
+    // ---- Regression tests of the independent review of PR 7 (review-pr7-security.md) ----
+
+    fn put_record(store: &SharedMemoryStore, record: &ScanRecord) {
+        store.insert(
+            &scan_key(&record.sha256),
+            serde_json::to_vec(record).unwrap(),
+        );
+        let pointer = ScanPointer {
+            submission: "20261207-abc".to_owned(),
+            sha256: record.sha256.clone(),
+            record_key: scan_key(&record.sha256),
+            scanned_at: record.scanned_at.clone(),
+        };
+        store.insert(
+            &pointer_key("20261207-abc"),
+            serde_json::to_vec(&pointer).unwrap(),
+        );
+    }
+
+    fn blocked() -> ScanRecord {
+        record(vec![
+            Finding::new("malware.signature", Class::Block, "ClamAV signature Eicar")
+                .at("data.txt", None),
+        ])
+    }
+
+    #[tokio::test]
+    async fn finding_2_a_block_that_arrives_after_the_timeout_rejects_a_pending_submission() {
+        let (store, audit) = setup(Status::Scanning, None);
+        let late = NOW + STUCK_AFTER_SECONDS + 120;
+        run(&store, &audit, late).await.unwrap();
+        let after = stored(&store);
+        assert_eq!(after.status, Status::Pending);
+        let scan = after.scan.clone().unwrap();
+        assert!(scan.provisional && scan.record_key.is_empty() && !scan.decision.auto_eligible);
+        // Nothing yet from the scanner: nothing changes, and asking again is cheap.
+        assert_eq!(
+            run(&store, &audit, late + 60).await.unwrap(),
+            Reconciled::Waiting
+        );
+
+        // The scanner was only slow: its record arrives and is used.
+        put_record(&store, &blocked());
+        assert!(matches!(
+            run(&store, &audit, late + 120).await.unwrap(),
+            Reconciled::Updated(_)
+        ));
+        let after = stored(&store);
+        assert_eq!(after.status, Status::Rejected);
+        assert!(!after.scan.unwrap().provisional);
+        assert_eq!(
+            after.note.as_deref(),
+            Some("Rejected by the automatic scan: malware.signature (data.txt)")
+        );
+        assert_eq!(
+            audit.kinds(),
+            [
+                "scan.timed_out",
+                "decision.review",
+                "scan.late_result",
+                "decision.rejected"
+            ]
+        );
+        // Done: a third run leaves it alone.
+        assert_eq!(
+            run(&store, &audit, late + 180).await.unwrap(),
+            Reconciled::Skipped
+        );
+    }
+
+    #[tokio::test]
+    async fn finding_2_a_late_block_on_a_submission_a_reviewer_has_is_put_on_it_without_changing_its_status()
+     {
+        let (store, audit) = setup(Status::Scanning, None);
+        let late = NOW + STUCK_AFTER_SECONDS + 120;
+        run(&store, &audit, late).await.unwrap();
+        // The review workflow opened its pull request in the meantime.
+        let mut review = stored(&store);
+        review.status = Status::InReview;
+        review.review_url = Some("https://github.com/Graphrt/graphrt-plugins/pull/1".to_owned());
+        store.insert(
+            &submission_key("20261207-abc"),
+            serde_json::to_vec(&review).unwrap(),
+        );
+        put_record(&store, &blocked());
+        run(&store, &audit, late + 60).await.unwrap();
+        let after = stored(&store);
+        assert_eq!(after.status, Status::InReview);
+        assert_eq!(
+            after.review_url.as_deref(),
+            Some("https://github.com/Graphrt/graphrt-plugins/pull/1")
+        );
+        assert!(
+            after
+                .note
+                .as_deref()
+                .is_some_and(|note| note
+                    .starts_with("The scan finished late and found problems, do not merge.")),
+            "{:?}",
+            after.note
+        );
+        assert_eq!(after.scan.unwrap().decision.outcome, Outcome::Rejected);
+        assert!(audit.kinds().contains(&"scan.late_result".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn finding_2_a_late_clean_result_replaces_the_provisional_summary() {
+        let (store, audit) = setup(Status::Scanning, None);
+        let late = NOW + STUCK_AFTER_SECONDS + 120;
+        run(&store, &audit, late).await.unwrap();
+        put_record(&store, &record(Vec::new()));
+        run(&store, &audit, late + 60).await.unwrap();
+        let after = stored(&store);
+        assert_eq!(after.status, Status::Pending);
+        assert!(!after.scan.unwrap().provisional);
+    }
+
+    #[tokio::test]
+    async fn finding_2_and_9_the_sweeper_decides_what_nobody_asks_about() {
+        let (store, audit) = setup(Status::Scanning, None);
+        watch(&store, "20261207-abc", NOW).await.unwrap();
+        watch(&store, "20261207-abc", NOW).await.unwrap();
+        let index = |store: &SharedMemoryStore| -> SweepIndex {
+            serde_json::from_slice(&store.read(SWEEP_KEY).unwrap()).unwrap()
+        };
+        assert_eq!(index(&store).entries.len(), 1, "listed once");
+
+        // The scanner died (out of memory, timeout, the message is in the dead letter queue): no record, ever.
+        let report = sweep(&store, &audit, None, &Thresholds::default(), NOW + 60)
+            .await
+            .unwrap();
+        assert_eq!((report.checked, report.decided, report.kept), (1, 0, 1));
+        assert_eq!(stored(&store).status, Status::Scanning, "not yet");
+        let report = sweep(
+            &store,
+            &audit,
+            None,
+            &Thresholds::default(),
+            NOW + STUCK_AFTER_SECONDS + 600,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (report.decided, report.kept),
+            (1, 1),
+            "decided, and watched for a late record"
+        );
+        let after = stored(&store);
+        assert_eq!(after.status, Status::Pending, "a human reviews it");
+        assert!(
+            after
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("scan.failed"))
+        );
+        assert!(
+            audit.kinds().contains(&"scan.timed_out".to_owned()),
+            "it leaves a trace: {:?}",
+            audit.kinds()
+        );
+
+        // The record comes after all: the next sweep applies it and the entry is done.
+        put_record(&store, &blocked());
+        let report = sweep(
+            &store,
+            &audit,
+            None,
+            &Thresholds::default(),
+            NOW + 2 * STUCK_AFTER_SECONDS + 900,
+        )
+        .await
+        .unwrap();
+        assert_eq!((report.decided, report.dropped), (1, 1));
+        assert_eq!(stored(&store).status, Status::Rejected);
+        assert!(index(&store).entries.is_empty());
+
+        // An entry whose submission is gone or decided is dropped, and a provisional one stops being watched.
+        watch(&store, "no-such", NOW).await.unwrap();
+        let report = sweep(
+            &store,
+            &audit,
+            None,
+            &Thresholds::default(),
+            NOW + 3 * STUCK_AFTER_SECONDS,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.dropped, 1);
+        assert!(index(&store).entries.is_empty());
+        let (store, audit) = setup(Status::Scanning, None);
+        watch(&store, "20261207-abc", NOW).await.unwrap();
+        sweep(
+            &store,
+            &audit,
+            None,
+            &Thresholds::default(),
+            NOW + STUCK_AFTER_SECONDS + 60,
+        )
+        .await
+        .unwrap();
+        let report = sweep(
+            &store,
+            &audit,
+            None,
+            &Thresholds::default(),
+            NOW + PROVISIONAL_WATCH_SECONDS + 60,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.dropped, 1, "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn finding_7_the_tarball_must_be_the_plugin_that_was_announced() {
+        let mut other = record(Vec::new());
+        other.report.plugin = Some("other-plugin".to_owned());
+        other.report.version = Some("1.0.0".to_owned());
+        let (store, audit) = setup(Status::Scanning, Some(other));
+        run(&store, &audit, NOW).await.unwrap();
+        let after = stored(&store);
+        assert_eq!(after.status, Status::Rejected);
+        assert!(
+            after
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("submission.mismatch")),
+            "{:?}",
+            after.note
+        );
+
+        let mut wrong_version = record(Vec::new());
+        wrong_version.report.plugin = Some("acme-crm".to_owned());
+        wrong_version.report.version = Some("2.0.0".to_owned());
+        let (store, audit) = setup(Status::Scanning, Some(wrong_version));
+        run(&store, &audit, NOW).await.unwrap();
+        assert_eq!(stored(&store).status, Status::Rejected);
+
+        let mut same = record(Vec::new());
+        same.report.plugin = Some("acme-crm".to_owned());
+        same.report.version = Some("1.0.0".to_owned());
+        let (store, audit) = setup(Status::Scanning, Some(same));
+        run(&store, &audit, NOW).await.unwrap();
+        let after = stored(&store);
+        assert_eq!(after.status, Status::Pending);
+        assert!(
+            !after
+                .scan
+                .unwrap()
+                .decision
+                .reasons
+                .iter()
+                .any(|reason| reason.code.starts_with("submission."))
+        );
+    }
+
+    #[tokio::test]
+    async fn finding_4_a_record_found_by_sha256_alone_is_not_used() {
+        // The record of the same bytes exists, but this submission has no pointer to it.
+        let (store, audit) = setup(Status::Scanning, None);
+        store.insert(
+            &scan_key(&"a".repeat(64)),
+            serde_json::to_vec(&record(Vec::new())).unwrap(),
+        );
+        assert_eq!(run(&store, &audit, NOW).await.unwrap(), Reconciled::Waiting);
+    }
+
+    #[tokio::test]
+    async fn finding_13_no_copy_is_left_when_the_write_is_refused() {
+        let (store, audit) = setup(Status::Scanning, Some(record(Vec::new())));
+        // Another writer changed the record after it was read: simulate by a store whose etag moved.
+        let before = store.read(&submission_key("20261207-abc")).unwrap();
+        let racing = SubmissionRace {
+            store: store.clone(),
+        };
+        let result = reconcile_submission(
+            &racing,
+            &audit,
+            None,
+            &Thresholds::default(),
+            "20261207-abc",
+            NOW,
+        )
+        .await;
+        assert!(matches!(result, Err(ReconcileError::Conflict)));
+        assert!(
+            store.read(&legacy_upload_key("20261207-abc")).is_none(),
+            "no archive copy for a submission nobody decided"
+        );
+        assert_eq!(store.read(&submission_key("20261207-abc")).unwrap(), before);
+    }
+
+    /// A store whose submission record changes between the read and the conditional write.
+    struct SubmissionRace {
+        store: SharedMemoryStore,
+    }
+
+    impl PublishStore for SubmissionRace {
+        async fn get_tagged(
+            &self,
+            key: &str,
+        ) -> Result<Option<(Vec<u8>, String)>, crate::store::StoreError> {
+            let found = self.store.get_tagged(key).await?;
+            if key == submission_key("20261207-abc") {
+                // The same bytes under a newer write number.
+                if let Some((bytes, _)) = &found {
+                    self.store.insert(key, bytes.clone());
+                }
+            }
+            Ok(found)
+        }
+        async fn put(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+            condition: WriteCondition,
+        ) -> Result<(), WriteError> {
+            self.store.put(key, bytes, condition).await
+        }
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<Option<crate::store::ObjectInfo>, crate::store::StoreError> {
+            self.store.head(key).await
+        }
+        async fn copy(&self, from: &str, to: &str) -> Result<bool, crate::store::StoreError> {
+            self.store.copy(from, to).await
+        }
+        async fn presign_put(
+            &self,
+            key: &str,
+            size: u64,
+            sha: &str,
+            expires: std::time::Duration,
+        ) -> Result<String, crate::store::StoreError> {
+            self.store.presign_put(key, size, sha, expires).await
+        }
+    }
+
+    #[tokio::test]
+    async fn events_reconcile_a_pointer_and_a_schedule_sweeps() {
+        let (store, audit) = setup(Status::Scanning, Some(blocked()));
+        let thresholds = Thresholds::default();
+        let event = serde_json::json!({"Records": [
+            {"s3": {"object": {"key": "v1/publish/scans/by-submission/20261207-abc.json"}}},
+            {"s3": {"object": {"key": "v1/publish/uploads/x.tar.gz"}}},
+            {"s3": {"object": {"key": "v1/publish/scans/by-submission/..%2F..%2Fx.json"}}},
+        ]});
+        handle_event(&store, &audit, None, &thresholds, "v1/", &event, NOW)
+            .await
+            .unwrap();
+        assert_eq!(stored(&store).status, Status::Rejected);
+
+        let (store, audit) = setup(Status::Scanning, None);
+        watch(&store, "20261207-abc", NOW).await.unwrap();
+        let schedule =
+            serde_json::json!({"source": "aws.events", "detail-type": "Scheduled Event"});
+        handle_event(
+            &store,
+            &audit,
+            None,
+            &thresholds,
+            "v1/",
+            &schedule,
+            NOW + STUCK_AFTER_SECONDS + 60,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored(&store).status, Status::Pending);
+
+        assert_eq!(
+            submission_id("v1/", "v1/publish/scans/by-submission/abc-1.json"),
+            Some("abc-1")
+        );
+        assert_eq!(submission_id("v1/", "v1/publish/scans/abc.json"), None);
+        assert_eq!(
+            submission_id("v1/", "publish/scans/by-submission/abc.json"),
+            None
         );
     }
 }

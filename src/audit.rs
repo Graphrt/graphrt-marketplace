@@ -1,8 +1,8 @@
 //! The audit log: one JSON object per event, written once to a bucket with Object Lock (governance, one year)
 //! that the writers cannot read back, overwrite or delete (`audit/<year>/<month>/<day>/<time>-<id>.json`).
 //!
-//! Writing is best effort for the request that caused it: a failure is logged as an error (`audit write failed`)
-//! and counted by an alarm, and does not undo what the caller did.
+//! Writing is best effort for the request that caused it: a failure is logged as an error (`audit write failed`),
+//! which a metric filter counts and an alarm reports (template.yaml), and does not undo what the caller did.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -30,6 +30,8 @@ pub struct AuditEvent {
     pub detail: Value,
 }
 
+static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl AuditEvent {
     pub fn new(kind: &str, source: &str) -> Self {
         Self {
@@ -52,8 +54,20 @@ impl AuditEvent {
             .at
             .split_once('T')
             .unwrap_or(("0000-00-00", "00:00:00Z"));
-        let digest =
-            sha256_hex(format!("{}{:?}{}", self.at, self.submission, self.kind).as_bytes());
+        // Everything that tells two events apart is hashed, with a counter and the clock's nanoseconds: two events of
+        // one second (two accounts hitting a limit) never share a key, or the second would be refused and lost.
+        let nonce = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.subsec_nanos())
+            .unwrap_or(0);
+        let digest = sha256_hex(
+            format!(
+                "{}|{}|{:?}|{:?}|{:?}|{:?}|{nonce}|{nanos}",
+                self.at, self.kind, self.submission, self.account_id, self.plugin, self.version
+            )
+            .as_bytes(),
+        );
         format!(
             "audit/{}/{}-{}-{}.json",
             date.replace('-', "/"),
@@ -162,5 +176,17 @@ mod tests {
         );
         assert!(first.key().ends_with("-scan-completed.json"));
         assert_ne!(first.key(), second.key());
+        // Two events with nothing but the second and the kind in common (the review found these colliding).
+        let (mut one, mut two) = (
+            AuditEvent::new("ratelimit.hit", "api"),
+            AuditEvent::new("ratelimit.hit", "api"),
+        );
+        (one.at, two.at) = (
+            "2026-12-07T10:15:00Z".to_owned(),
+            "2026-12-07T10:15:00Z".to_owned(),
+        );
+        (one.account_id, two.account_id) = (Some("acct-a".to_owned()), Some("acct-b".to_owned()));
+        assert_ne!(one.key(), two.key());
+        assert_ne!(one.key(), one.key(), "even the same event twice");
     }
 }

@@ -33,15 +33,35 @@ async fn main() -> Result<(), Error> {
         .with_current_span(false)
         .without_time()
         .init();
-    let bucket = std::env::var("MARKETPLACE_BUCKET").map_err(|_| "MARKETPLACE_BUCKET is not set")?;
+    let bucket =
+        std::env::var("MARKETPLACE_BUCKET").map_err(|_| "MARKETPLACE_BUCKET is not set")?;
     let prefix = std::env::var("MARKETPLACE_PREFIX").unwrap_or_else(|_| "v1/".to_owned());
     let config = aws_config::load_from_env().await;
     let client = aws_sdk_s3::Client::new(&config);
     let store = S3Store::new(client.clone(), bucket.clone(), prefix.clone());
-    let cache = CatalogCache::new(S3Store::new(client.clone(), bucket, prefix.clone()), Duration::from_secs(30));
+    let cache = CatalogCache::new(
+        S3Store::new(client.clone(), bucket, prefix.clone()),
+        Duration::from_secs(30),
+    );
     match std::env::var("AUDIT_BUCKET") {
-        Ok(audit_bucket) => run(App { store, cache, audit: S3Audit::new(client, audit_bucket), prefix }).await,
-        Err(_) => run(App { store, cache, audit: NoAudit, prefix }).await,
+        Ok(audit_bucket) => {
+            run(App {
+                store,
+                cache,
+                audit: S3Audit::new(client, audit_bucket),
+                prefix,
+            })
+            .await
+        }
+        Err(_) => {
+            run(App {
+                store,
+                cache,
+                audit: NoAudit,
+                prefix,
+            })
+            .await
+        }
     }
 }
 

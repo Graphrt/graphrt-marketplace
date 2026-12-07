@@ -54,7 +54,13 @@ impl Default for FeedLimits {
 impl FeedLimits {
     /// For tests with a few records.
     pub fn lenient() -> Self {
-        Self { min_packages: 1, min_advisories: 1, max_shrink: 1.0, canary: None, max_unpacked: 1 << 30 }
+        Self {
+            min_packages: 1,
+            min_advisories: 1,
+            max_shrink: 1.0,
+            canary: None,
+            max_unpacked: 1 << 30,
+        }
     }
 }
 
@@ -80,7 +86,9 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     loop {
-        let read = file.read(&mut buffer).map_err(|failure| failure.to_string())?;
+        let read = file
+            .read(&mut buffer)
+            .map_err(|failure| failure.to_string())?;
         if read == 0 {
             break;
         }
@@ -93,7 +101,10 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 pub fn cvd_version(path: &Path) -> Option<String> {
     use std::io::Read;
     let mut header = [0u8; 512];
-    std::fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
+    std::fs::File::open(path)
+        .ok()?
+        .read_exact(&mut header)
+        .ok()?;
     let text = String::from_utf8_lossy(&header);
     let mut parts = text.split(':');
     (parts.next()? == "ClamAV-VDB").then_some(())?;
@@ -101,20 +112,35 @@ pub fn cvd_version(path: &Path) -> Option<String> {
 }
 
 /// A new ClamAV database against the one in use: readable, not empty, not much smaller, not older.
-pub fn check_cvd(file: &str, previous: Option<&FeedEntry>, size: u64, version: Option<&str>) -> Result<(), String> {
+pub fn check_cvd(
+    file: &str,
+    previous: Option<&FeedEntry>,
+    size: u64,
+    version: Option<&str>,
+) -> Result<(), String> {
     let version = version.ok_or_else(|| format!("{file} has no ClamAV header"))?;
-    let number: u64 = version.parse().map_err(|_| format!("{file} has the version `{version}`"))?;
+    let number: u64 = version
+        .parse()
+        .map_err(|_| format!("{file} has the version `{version}`"))?;
     if size == 0 {
         return Err(format!("{file} is empty"));
     }
     if let Some(previous) = previous {
         if previous.bytes > 0 && size.saturating_mul(2) < previous.bytes {
-            return Err(format!("{file} shrank from {} to {size} bytes", previous.bytes));
+            return Err(format!(
+                "{file} shrank from {} to {size} bytes",
+                previous.bytes
+            ));
         }
-        if let Some(before) = previous.version.as_deref().and_then(|text| text.parse::<u64>().ok())
+        if let Some(before) = previous
+            .version
+            .as_deref()
+            .and_then(|text| text.parse::<u64>().ok())
             && number < before
         {
-            return Err(format!("{file} went back from version {before} to {number}"));
+            return Err(format!(
+                "{file} went back from version {before} to {number}"
+            ));
         }
     }
     Ok(())
@@ -159,14 +185,24 @@ impl<S: FileStore> FeedsJob<S> {
     }
 
     fn upsert(manifest: &mut FeedsManifest, entry: FeedEntry) {
-        manifest.feeds.retain(|existing| existing.name != entry.name);
+        manifest
+            .feeds
+            .retain(|existing| existing.name != entry.name);
         manifest.feeds.push(entry);
-        manifest.feeds.sort_by(|left, right| left.name.cmp(&right.name));
+        manifest
+            .feeds
+            .sort_by(|left, right| left.name.cmp(&right.name));
     }
 
-    async fn clamav(&self, manifest: &mut FeedsManifest, report: &mut FeedsReport) -> Result<(), String> {
+    async fn clamav(
+        &self,
+        manifest: &mut FeedsManifest,
+        report: &mut FeedsReport,
+    ) -> Result<(), String> {
         let database = self.work_dir.join("clamav");
-        tokio::fs::create_dir_all(&database).await.map_err(|failure| failure.to_string())?;
+        tokio::fs::create_dir_all(&database)
+            .await
+            .map_err(|failure| failure.to_string())?;
         // What the last run stored goes first into the directory: freshclam then downloads only a database that
         // changed upstream, not all of them every time.
         for file in CLAMAV_FILES {
@@ -183,7 +219,9 @@ impl<S: FileStore> FeedsJob<S> {
             "DatabaseDirectory {}\nDatabaseMirror database.clamav.net\nDNSDatabaseInfo no\nScriptedUpdates no\nMaxAttempts 3\nConnectTimeout 30\nReceiveTimeout 120\n",
             database.display()
         );
-        tokio::fs::write(&config, text).await.map_err(|failure| failure.to_string())?;
+        tokio::fs::write(&config, text)
+            .await
+            .map_err(|failure| failure.to_string())?;
         let child = Command::new(&self.freshclam)
             .arg(format!("--config-file={}", config.display()))
             .arg("--stdout")
@@ -195,8 +233,16 @@ impl<S: FileStore> FeedsJob<S> {
             .map_err(|_| "freshclam did not finish in time".to_owned())?
             .map_err(|failure| format!("freshclam cannot run: {failure}"))?;
         if !output.status.success() {
-            let tail: String = String::from_utf8_lossy(&output.stdout).lines().rev().take(4).collect::<Vec<_>>().join(" | ");
-            return Err(format!("freshclam exited with {:?}: {tail}", output.status.code()));
+            let tail: String = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            return Err(format!(
+                "freshclam exited with {:?}: {tail}",
+                output.status.code()
+            ));
         }
         let mut refused = Vec::new();
         for file in CLAMAV_FILES {
@@ -205,7 +251,10 @@ impl<S: FileStore> FeedsJob<S> {
                 refused.push(format!("freshclam did not produce {file}"));
                 continue;
             }
-            let size = tokio::fs::metadata(&path).await.map(|meta| meta.len()).unwrap_or(0);
+            let size = tokio::fs::metadata(&path)
+                .await
+                .map(|meta| meta.len())
+                .unwrap_or(0);
             let version = cvd_version(&path);
             // The databases keep what is in use (the old entry) when the new one is refused.
             if let Err(why) = check_cvd(file, manifest.entry(file), size, version.as_deref()) {
@@ -213,28 +262,53 @@ impl<S: FileStore> FeedsJob<S> {
                 continue;
             }
             let sha256 = sha256_file(&path)?;
-            let known = manifest.entry(file).filter(|entry| entry.sha256 == sha256).map(|entry| entry.key.clone());
+            let known = manifest
+                .entry(file)
+                .filter(|entry| entry.sha256 == sha256)
+                .map(|entry| entry.key.clone());
             let key = match known {
                 Some(key) => {
                     report.confirmed.push(key.clone());
                     key
                 }
                 None => {
-                    let key = format!("scan-feeds/clamav/{}/{file}", sha256.get(..16).unwrap_or(&sha256));
-                    self.store.put_file(&key, &path).await.map_err(|failure| failure.to_string())?;
+                    let key = format!(
+                        "scan-feeds/clamav/{}/{file}",
+                        sha256.get(..16).unwrap_or(&sha256)
+                    );
+                    self.store
+                        .put_file(&key, &path)
+                        .await
+                        .map_err(|failure| failure.to_string())?;
                     report.updated.push(key.clone());
                     key
                 }
             };
             Self::upsert(
                 manifest,
-                FeedEntry { name: file.to_owned(), key, sha256, bytes: size, version, count: None, fetched_at: now_iso() },
+                FeedEntry {
+                    name: file.to_owned(),
+                    key,
+                    sha256,
+                    bytes: size,
+                    version,
+                    count: None,
+                    fetched_at: now_iso(),
+                },
             );
         }
-        if refused.is_empty() { Ok(()) } else { Err(refused.join("; ")) }
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(refused.join("; "))
+        }
     }
 
-    async fn osv(&self, manifest: &mut FeedsManifest, report: &mut FeedsReport) -> Result<(), String> {
+    async fn osv(
+        &self,
+        manifest: &mut FeedsManifest,
+        report: &mut FeedsReport,
+    ) -> Result<(), String> {
         let archive = self.work_dir.join("osv-npm.zip");
         let client = reqwest::Client::builder()
             .https_only(true)
@@ -243,12 +317,22 @@ impl<S: FileStore> FeedsJob<S> {
             .redirect(reqwest::redirect::Policy::limited(3))
             .build()
             .map_err(|failure| failure.to_string())?;
-        let response = client.get(&self.osv_url).send().await.map_err(|failure| failure.to_string())?;
+        let response = client
+            .get(&self.osv_url)
+            .send()
+            .await
+            .map_err(|failure| failure.to_string())?;
         if !response.status().is_success() {
             return Err(format!("{} answered {}", self.osv_url, response.status()));
         }
-        let version = response.headers().get("last-modified").and_then(|value| value.to_str().ok()).map(str::to_owned);
-        let mut file = tokio::fs::File::create(&archive).await.map_err(|failure| failure.to_string())?;
+        let version = response
+            .headers()
+            .get("last-modified")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let mut file = tokio::fs::File::create(&archive)
+            .await
+            .map_err(|failure| failure.to_string())?;
         let mut stream = response.bytes_stream();
         let mut total = 0u64;
         while let Some(chunk) = stream.next().await {
@@ -257,7 +341,9 @@ impl<S: FileStore> FeedsJob<S> {
             if total > OSV_MAX_BYTES {
                 return Err("the OSV dump is bigger than expected".to_owned());
             }
-            file.write_all(&chunk).await.map_err(|failure| failure.to_string())?;
+            file.write_all(&chunk)
+                .await
+                .map_err(|failure| failure.to_string())?;
         }
         file.flush().await.map_err(|failure| failure.to_string())?;
         drop(file);
@@ -273,20 +359,34 @@ impl<S: FileStore> FeedsJob<S> {
         let compressed = encoder.finish().map_err(|failure| failure.to_string())?;
         let sha256 = hex::encode(Sha256::digest(&compressed));
         let bytes = compressed.len() as u64;
-        let known = manifest.entry(FEED_OSV).filter(|entry| entry.sha256 == sha256).map(|entry| entry.key.clone());
+        let known = manifest
+            .entry(FEED_OSV)
+            .filter(|entry| entry.sha256 == sha256)
+            .map(|entry| entry.key.clone());
         let key = match known {
             Some(key) => {
                 report.confirmed.push(key.clone());
                 key
             }
             None => {
-                let key = format!("scan-feeds/osv/{}-npm.json.gz", sha256.get(..16).unwrap_or(&sha256));
-                self.store.put_bytes(&key, compressed).await.map_err(|failure| failure.to_string())?;
+                let key = format!(
+                    "scan-feeds/osv/{}-npm.json.gz",
+                    sha256.get(..16).unwrap_or(&sha256)
+                );
+                self.store
+                    .put_bytes(&key, compressed)
+                    .await
+                    .map_err(|failure| failure.to_string())?;
                 report.updated.push(key.clone());
                 key
             }
         };
-        tracing::info!(packages = index.packages.len(), advisories, bytes, "advisory index built");
+        tracing::info!(
+            packages = index.packages.len(),
+            advisories,
+            bytes,
+            "advisory index built"
+        );
         Self::upsert(
             manifest,
             FeedEntry {
@@ -303,7 +403,12 @@ impl<S: FileStore> FeedsJob<S> {
     }
 
     /// Floors, the canary and the shrink check. The index in use stays when a refresh does not pass.
-    fn check_index(&self, index: &OsvIndex, advisories: usize, previous: Option<&FeedEntry>) -> Result<(), String> {
+    fn check_index(
+        &self,
+        index: &OsvIndex,
+        advisories: usize,
+        previous: Option<&FeedEntry>,
+    ) -> Result<(), String> {
         let limits = &self.limits;
         if index.packages.len() < limits.min_packages || advisories < limits.min_advisories {
             return Err(format!(
@@ -314,14 +419,21 @@ impl<S: FileStore> FeedsJob<S> {
             ));
         }
         if let Some((name, version)) = &limits.canary
-            && !index.advisories(name, version).iter().any(|advisory| advisory.malicious)
+            && !index
+                .advisories(name, version)
+                .iter()
+                .any(|advisory| advisory.malicious)
         {
-            return Err(format!("the dump does not report {name}@{version} as malicious"));
+            return Err(format!(
+                "the dump does not report {name}@{version} as malicious"
+            ));
         }
         if let Some(before) = previous.and_then(|entry| entry.count)
             && (advisories as f64) < (before as f64) * (1.0 - limits.max_shrink)
         {
-            return Err(format!("the dump shrank from {before} to {advisories} advisories"));
+            return Err(format!(
+                "the dump shrank from {before} to {advisories} advisories"
+            ));
         }
         Ok(())
     }
@@ -365,7 +477,6 @@ pub fn build_index(archive: &Path, max_unpacked: u64) -> Result<OsvIndex, String
     Ok(index)
 }
 
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -380,7 +491,9 @@ mod tests {
         {
             let mut writer = zip::ZipWriter::new(&mut cursor);
             for (name, body) in records {
-                writer.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+                writer
+                    .start_file(*name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
                 writer.write_all(body.as_bytes()).unwrap();
             }
             writer.finish().unwrap();
@@ -401,12 +514,26 @@ mod tests {
     fn the_dump_becomes_an_index() {
         let dir = temp("feeds-dump");
         let path = dir.join("npm.zip");
-        std::fs::write(&path, zip_of(&[("MAL-1.json", MAL), ("broken.json", "{"), ("readme.txt", "not a record")])).unwrap();
+        std::fs::write(
+            &path,
+            zip_of(&[
+                ("MAL-1.json", MAL),
+                ("broken.json", "{"),
+                ("readme.txt", "not a record"),
+            ]),
+        )
+        .unwrap();
         let index = build_index(&path, 1 << 20).unwrap();
         assert_eq!(index.advisories("evil", "1.0.0").len(), 1);
-        assert!(build_index(&path, 10).is_err(), "an unpacked size over the bound is refused");
+        assert!(
+            build_index(&path, 10).is_err(),
+            "an unpacked size over the bound is refused"
+        );
         std::fs::write(&path, zip_of(&[("x.json", r#"{"id":"PYSEC-1"}"#)])).unwrap();
-        assert!(build_index(&path, 1 << 20).is_err(), "a dump without npm advisories is not trusted");
+        assert!(
+            build_index(&path, 1 << 20).is_err(),
+            "a dump without npm advisories is not trusted"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -432,16 +559,43 @@ mod tests {
     fn a_small_or_canary_less_or_shrunken_dump_is_refused() {
         let dump = index_of(&[MAL]);
         // The floors of a real dump refuse a one record dump, however well formed.
-        assert!(job(FeedLimits::default()).check_index(&dump, 1, None).is_err());
+        assert!(
+            job(FeedLimits::default())
+                .check_index(&dump, 1, None)
+                .is_err()
+        );
         // The canary must be reported as malicious.
-        let strict = FeedLimits { canary: Some(("evil".into(), "1.0.0".into())), ..FeedLimits::lenient() };
+        let strict = FeedLimits {
+            canary: Some(("evil".into(), "1.0.0".into())),
+            ..FeedLimits::lenient()
+        };
         assert!(job(strict.clone()).check_index(&dump, 1, None).is_ok());
-        let other = index_of(&[r#"{"id":"GHSA-1","affected":[{"package":{"ecosystem":"npm","name":"evil"},"versions":["1.0.0"]}]}"#]);
-        assert!(job(strict).check_index(&other, 1, None).is_err(), "a GHSA is not the canary's MAL record");
+        let other = index_of(&[
+            r#"{"id":"GHSA-1","affected":[{"package":{"ecosystem":"npm","name":"evil"},"versions":["1.0.0"]}]}"#,
+        ]);
+        assert!(
+            job(strict).check_index(&other, 1, None).is_err(),
+            "a GHSA is not the canary's MAL record"
+        );
         // Shrinking by more than a fifth keeps the index in use.
-        let limits = FeedLimits { max_shrink: 0.2, ..FeedLimits::lenient() };
-        let previous = FeedEntry { name: FEED_OSV.into(), key: "k".into(), sha256: "s".into(), bytes: 1, version: None, count: Some(100), fetched_at: now_iso() };
-        assert!(job(limits.clone()).check_index(&dump, 79, Some(&previous)).is_err());
+        let limits = FeedLimits {
+            max_shrink: 0.2,
+            ..FeedLimits::lenient()
+        };
+        let previous = FeedEntry {
+            name: FEED_OSV.into(),
+            key: "k".into(),
+            sha256: "s".into(),
+            bytes: 1,
+            version: None,
+            count: Some(100),
+            fetched_at: now_iso(),
+        };
+        assert!(
+            job(limits.clone())
+                .check_index(&dump, 79, Some(&previous))
+                .is_err()
+        );
         assert!(job(limits).check_index(&dump, 80, Some(&previous)).is_ok());
     }
 
@@ -449,7 +603,9 @@ mod tests {
     fn cvd_headers_and_rollbacks() {
         let dir = temp("feeds-cvd");
         let path = dir.join("daily.cvd");
-        let mut header = b"ClamAV-VDB:07 Dec 2026 10-00 +0000:28123:99999:90:md5:sig:builder:1796000000".to_vec();
+        let mut header =
+            b"ClamAV-VDB:07 Dec 2026 10-00 +0000:28123:99999:90:md5:sig:builder:1796000000"
+                .to_vec();
         header.resize(512, b' ');
         std::fs::write(&path, header).unwrap();
         assert_eq!(cvd_version(&path).as_deref(), Some("28123"));
@@ -457,11 +613,27 @@ mod tests {
         assert_eq!(cvd_version(&path), None);
         std::fs::remove_dir_all(&dir).unwrap();
 
-        let previous = FeedEntry { name: "daily.cvd".into(), key: "k".into(), sha256: "s".into(), bytes: 1000, version: Some("100".into()), count: None, fetched_at: now_iso() };
+        let previous = FeedEntry {
+            name: "daily.cvd".into(),
+            key: "k".into(),
+            sha256: "s".into(),
+            bytes: 1000,
+            version: Some("100".into()),
+            count: None,
+            fetched_at: now_iso(),
+        };
         assert!(check_cvd("daily.cvd", Some(&previous), 1000, Some("100")).is_ok());
         assert!(check_cvd("daily.cvd", Some(&previous), 1000, Some("101")).is_ok());
-        assert!(check_cvd("daily.cvd", Some(&previous), 1000, Some("99")).unwrap_err().contains("went back"));
-        assert!(check_cvd("daily.cvd", Some(&previous), 400, Some("101")).unwrap_err().contains("shrank"));
+        assert!(
+            check_cvd("daily.cvd", Some(&previous), 1000, Some("99"))
+                .unwrap_err()
+                .contains("went back")
+        );
+        assert!(
+            check_cvd("daily.cvd", Some(&previous), 400, Some("101"))
+                .unwrap_err()
+                .contains("shrank")
+        );
         assert!(check_cvd("daily.cvd", Some(&previous), 0, Some("101")).is_err());
         assert!(check_cvd("daily.cvd", None, 10, None).is_err());
     }
@@ -497,25 +669,50 @@ mod tests {
         };
         let report = run(fake_freshclam(&tools, "200", 2000)).await;
         assert_eq!(report.updated.len(), 3, "{report:?}");
-        let manifest: FeedsManifest = serde_json::from_slice(&store.read(FEEDS_MANIFEST_KEY).unwrap()).unwrap();
+        let manifest: FeedsManifest =
+            serde_json::from_slice(&store.read(FEEDS_MANIFEST_KEY).unwrap()).unwrap();
         let daily = manifest.entry("daily.cvd").unwrap().clone();
-        assert!(daily.key.starts_with("scan-feeds/clamav/") && daily.key.ends_with("/daily.cvd"), "{}", daily.key);
+        assert!(
+            daily.key.starts_with("scan-feeds/clamav/") && daily.key.ends_with("/daily.cvd"),
+            "{}",
+            daily.key
+        );
         assert!(store.read(&daily.key).is_some());
-        assert!(report.errors.iter().any(|error| error.starts_with("osv:")), "the dump could not be fetched: {report:?}");
+        assert!(
+            report.errors.iter().any(|error| error.starts_with("osv:")),
+            "the dump could not be fetched: {report:?}"
+        );
         assert!(manifest.entry(FEED_OSV).is_none());
 
         // The same version again: confirmed, nothing uploaded.
         let report = run(fake_freshclam(&tools, "200", 2000)).await;
-        assert_eq!((report.updated.len(), report.confirmed.len()), (0, 3), "{report:?}");
+        assert_eq!(
+            (report.updated.len(), report.confirmed.len()),
+            (0, 3),
+            "{report:?}"
+        );
 
         // An older version and a much smaller file are refused, the entries in use stay.
         let report = run(fake_freshclam(&tools, "150", 2000)).await;
-        assert!(report.errors.iter().any(|error| error.contains("went back")), "{report:?}");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("went back")),
+            "{report:?}"
+        );
         let report = run(fake_freshclam(&tools, "201", 100)).await;
-        assert!(report.errors.iter().any(|error| error.contains("shrank")), "{report:?}");
-        let after: FeedsManifest = serde_json::from_slice(&store.read(FEEDS_MANIFEST_KEY).unwrap()).unwrap();
+        assert!(
+            report.errors.iter().any(|error| error.contains("shrank")),
+            "{report:?}"
+        );
+        let after: FeedsManifest =
+            serde_json::from_slice(&store.read(FEEDS_MANIFEST_KEY).unwrap()).unwrap();
         assert_eq!(after.entry("daily.cvd").unwrap().key, daily.key);
-        assert_eq!(after.entry("daily.cvd").unwrap().version.as_deref(), Some("200"));
+        assert_eq!(
+            after.entry("daily.cvd").unwrap().version.as_deref(),
+            Some("200")
+        );
         std::fs::remove_dir_all(&tools).unwrap();
     }
 
@@ -535,7 +732,13 @@ mod tests {
         let started = std::time::Instant::now();
         let index = build_index(Path::new(&path), FeedLimits::default().max_unpacked).unwrap();
         let advisories: usize = index.packages.values().map(Vec::len).sum();
-        job(FeedLimits::default()).check_index(&index, advisories, None).unwrap();
-        eprintln!("packages {}, advisories {advisories}, {:.1}s", index.packages.len(), started.elapsed().as_secs_f64());
+        job(FeedLimits::default())
+            .check_index(&index, advisories, None)
+            .unwrap();
+        eprintln!(
+            "packages {}, advisories {advisories}, {:.1}s",
+            index.packages.len(),
+            started.elapsed().as_secs_f64()
+        );
     }
 }

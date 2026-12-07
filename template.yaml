@@ -21,12 +21,26 @@ Parameters:
     Description: >-
       The scanner and feeds container image in ECR (graphrt-marketplace-scanner, immutable tags). deploy.yml builds
       and pushes it first and passes the tag of the version being deployed.
+  AlarmTopicArn:
+    Type: String
+    Default: '-'
+    Description: >-
+      SNS topic the alarms notify (the people who answer for the scan pipeline). '-' creates the alarms without an
+      action: they show in CloudWatch and wake nobody. This stack cannot create the topic (its role has no SNS).
+  ReconcileRoleName:
+    Type: String
+    Default: graphrt-marketplace-api
+    Description: >-
+      Role of the reconcile function. It is the API's role until graphrt-marketplace-reconcile exists in the
+      github-deploy-roles stack (it needs only: read v1/*, write v1/publish/submissions and v1/publish/sweep,
+      copy within v1/publish, append to the audit bucket, read the catalog).
   RateLimits:
     Type: String
     Default: '{}'
     Description: JSON of per account publish limits (see RateLimits in src/publish.rs); {} keeps the defaults.
 
 Conditions:
+  HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, '-']]
   HasDomain: !And
     - !Not [!Equals [!Ref DomainName, '-']]
     - !Not [!Equals [!Ref CertificateArn, '-']]
@@ -237,8 +251,10 @@ Resources:
     Type: AWS::SQS::Queue
     Properties:
       QueueName: graphrt-marketplace-scan
-      # At least six times the scanner timeout, so a message is not handed out again while it is being scanned.
-      VisibilityTimeout: 1800
+      # Three times the scanner timeout: a message is not handed out again while it is being scanned, and one whose
+      # scanner was killed is tried again after 15 minutes (three tries, then the dead letter queue; the sweeper of the
+      # reconcile function turns a submission without a scan into a review whatever happens to the message).
+      VisibilityTimeout: 900
       MessageRetentionPeriod: 345600
       SqsManagedSseEnabled: true
       RedrivePolicy:
@@ -344,8 +360,11 @@ Resources:
       Runtime: provided.al2023
       Architectures: [arm64]
       MemorySize: 512
-      Timeout: 60
-      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/graphrt-marketplace-api
+      Timeout: 120
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${ReconcileRoleName}
+      EventInvokeConfig:
+        MaximumRetryAttempts: 2
+        MaximumEventAgeInSeconds: 21600
       Environment:
         Variables:
           MARKETPLACE_BUCKET: !Sub graphrt-marketplace-${AWS::AccountId}
@@ -353,6 +372,14 @@ Resources:
           AUDIT_BUCKET: !Ref AuditBucket
           RUST_LOG: info
       Events:
+        # Every 10 minutes: decides what no event will (a scanner that died, a message in the dead letter queue, a
+        # result that came late) and watches provisional decisions for a late record.
+        Sweep:
+          Type: Schedule
+          Properties:
+            Name: graphrt-marketplace-sweep
+            Description: Reconcile the submissions that still wait for a scan
+            Schedule: rate(10 minutes)
         ScanStored:
           Type: S3
           Properties:
@@ -364,11 +391,12 @@ Resources:
                   - { Name: prefix, Value: v1/publish/scans/by-submission/ }
                   - { Name: suffix, Value: .json }
 
+  # Alarms notify AlarmTopicArn when it is set. Missing data is a failure for the ones that must always have data.
   ScanDeadLetterAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: graphrt-marketplace-scan-dead-letters
-      AlarmDescription: A submission could not be scanned three times and is in the dead letter queue
+      AlarmDescription: A submission could not be scanned three times and is in the dead letter queue (the sweeper sends it to a human)
       Namespace: AWS/SQS
       MetricName: ApproximateNumberOfMessagesVisible
       Dimensions: [{ Name: QueueName, Value: !GetAtt ScanDeadLetterQueue.QueueName }]
@@ -378,27 +406,62 @@ Resources:
       Threshold: 0
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+
+  # The feeds function must run: no invocation in a day is a failure, so a schedule that vanished is caught too.
+  FeedsNotRunningAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: graphrt-marketplace-feeds-not-running
+      AlarmDescription: The feeds function did not run in the last day; after 48 hours every scan is incomplete and goes to a human
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions: [{ Name: FunctionName, Value: !Ref FeedsFunction }]
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
 
   FeedsFailedAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: graphrt-marketplace-feeds-failed
-      AlarmDescription: The scan feeds could not be refreshed; after 48 hours every scan is incomplete and goes to a human
+      AlarmDescription: A refresh of the scan feeds failed (a source could not be fetched or its result was refused)
       Namespace: AWS/Lambda
       MetricName: Errors
       Dimensions: [{ Name: FunctionName, Value: !Ref FeedsFunction }]
       Statistic: Sum
       Period: 43200
-      EvaluationPeriods: 2
+      EvaluationPeriods: 1
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+
+  ScannerFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: graphrt-marketplace-scanner-failed
+      AlarmDescription: The scanner function failed (out of memory, timeout or an error); the message is retried and the submission ends in review
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref ScannerFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
 
   ReconcileFailedAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: graphrt-marketplace-reconcile-failed
-      AlarmDescription: A finished scan could not be applied to its submission
+      AlarmDescription: A finished scan could not be applied to its submission, or the sweep failed
       Namespace: AWS/Lambda
       MetricName: Errors
       Dimensions: [{ Name: FunctionName, Value: !Ref ReconcileFunction }]
@@ -408,6 +471,56 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+
+  # The sweep runs every 10 minutes; fewer than three runs in an hour means it does not.
+  SweepNotRunningAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: graphrt-marketplace-sweep-not-running
+      AlarmDescription: The sweep of submissions waiting for a scan did not run; a scan that never arrives would wait for a publisher to ask
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions: [{ Name: FunctionName, Value: !Ref ReconcileFunction }]
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+
+  # An audit event that could not be written is logged as `audit write failed` by the API and reconcile functions.
+  AuditFailedApiFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApiLogGroup
+      FilterPattern: '"audit write failed"'
+      MetricTransformations:
+        - { MetricNamespace: graphrt-marketplace, MetricName: AuditWriteFailed, MetricValue: '1', DefaultValue: 0 }
+
+  AuditFailedReconcileFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ReconcileLogGroup
+      FilterPattern: '"audit write failed"'
+      MetricTransformations:
+        - { MetricNamespace: graphrt-marketplace, MetricName: AuditWriteFailed, MetricValue: '1', DefaultValue: 0 }
+
+  AuditFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: graphrt-marketplace-audit-write-failed
+      AlarmDescription: An audit event could not be written to the audit bucket
+      Namespace: graphrt-marketplace
+      MetricName: AuditWriteFailed
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
 
   BlobsOriginAccessControl:
     Type: AWS::CloudFront::OriginAccessControl

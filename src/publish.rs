@@ -537,7 +537,11 @@ async fn create_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
     let now_seconds = now_unix();
     // The account's submissions are read together (16 at a time), not one after the other.
     let mut reads: Vec<Result<Option<(Submission, String)>, Response>> = Vec::new();
-    let keys: Vec<String> = index.submissions.iter().map(|id| submission_key(id)).collect();
+    let keys: Vec<String> = index
+        .submissions
+        .iter()
+        .map(|id| submission_key(id))
+        .collect();
     for chunk in keys.chunks(16) {
         let batch = futures::future::join_all(
             chunk
@@ -551,8 +555,8 @@ async fn create_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
         if let Some((existing, _)) = read? {
             let created = unix_from_iso(&existing.created_at).unwrap_or(0);
             // An upload that was never completed stops counting after an hour (the presigned URL lasts 15 minutes).
-            let abandoned =
-                existing.status == Status::Uploading && now_seconds.saturating_sub(created) > UPLOAD_ABANDONED_SECONDS;
+            let abandoned = existing.status == Status::Uploading
+                && now_seconds.saturating_sub(created) > UPLOAD_ABANDONED_SECONDS;
             if existing.status.is_open() && !abandoned {
                 open += 1;
             }
@@ -819,14 +823,25 @@ async fn complete_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
         Status::Uploading => {}
         // Asked again while the scan has not started: the queue message may have been lost, send it again.
         Status::Scanning => {
-            let waited = now_unix().saturating_sub(unix_from_iso(&submission.updated_at).unwrap_or(0));
+            let waited =
+                now_unix().saturating_sub(unix_from_iso(&submission.updated_at).unwrap_or(0));
             if waited < REQUEUE_AFTER_SECONDS {
-                return Ok(ok(200, json!(refreshed(context, snapshot, submission).await)));
+                return Ok(ok(
+                    200,
+                    json!(refreshed(context, snapshot, submission).await),
+                ));
             }
-            let requeued = Submission { updated_at: now_iso(), ..submission };
+            let requeued = Submission {
+                updated_at: now_iso(),
+                ..submission
+            };
             context
                 .store
-                .put(&submission_key(id), to_bytes(&requeued)?, WriteCondition::Matches(etag))
+                .put(
+                    &submission_key(id),
+                    to_bytes(&requeued)?,
+                    WriteCondition::Matches(etag),
+                )
                 .await
                 .map_err(write_failed)?;
             enqueue(context, snapshot, &requeued).await?;
@@ -893,9 +908,22 @@ async fn complete_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
     if let Err(failure) = enqueue(context, snapshot, &queued).await {
         // Back to `uploading`, so that asking again goes through the whole step instead of waiting for the
         // requeue interval of a message that was never sent.
-        if let Ok(Some((_, etag))) = read_json::<S, Submission>(&context.store, &submission_key(id)).await {
-            let restored = Submission { status: Status::Uploading, updated_at: now_iso(), ..queued.clone() };
-            let _ = context.store.put(&submission_key(id), to_bytes(&restored)?, WriteCondition::Matches(etag)).await;
+        if let Ok(Some((_, etag))) =
+            read_json::<S, Submission>(&context.store, &submission_key(id)).await
+        {
+            let restored = Submission {
+                status: Status::Uploading,
+                updated_at: now_iso(),
+                ..queued.clone()
+            };
+            let _ = context
+                .store
+                .put(
+                    &submission_key(id),
+                    to_bytes(&restored)?,
+                    WriteCondition::Matches(etag),
+                )
+                .await;
         }
         return Err(failure);
     }
@@ -1556,6 +1584,119 @@ mod tests {
         assert_eq!(
             RateLimits::from_env_text(Some("nonsense")),
             RateLimits::default()
+        );
+    }
+
+    // ---- Regression tests of the independent review of PR 7 (review-pr7-security.md) ----
+
+    fn backdate(context: &TestContext, id: &str, seconds: u64) {
+        let key = submission_key(id);
+        let mut record: Submission =
+            serde_json::from_slice(&context.store.read(&key).unwrap()).unwrap();
+        let then = crate::clock::iso_from_unix(now_unix() - seconds);
+        record.created_at = then.clone();
+        record.updated_at = then;
+        context
+            .store
+            .insert(&key, serde_json::to_vec(&record).unwrap());
+    }
+
+    #[tokio::test]
+    async fn finding_8_asking_again_queues_a_scanning_submission_only_now_and_then() {
+        let context = context();
+        let (id, _) = submit_and_complete(&context, "acme-crm", "1.0.0").await;
+        let ask = || async {
+            call(
+                &context,
+                "POST",
+                &complete_path(&id),
+                Some("token-a"),
+                json!({}),
+            )
+            .await
+        };
+        assert_eq!(ask().await.0, 200);
+        assert_eq!(context.queue.sent().len(), 1);
+        for _ in 0..20 {
+            assert_eq!(ask().await.0, 200);
+        }
+        assert_eq!(
+            context.queue.sent().len(),
+            1,
+            "twenty more asks queue nothing"
+        );
+        backdate(&context, &id, REQUEUE_AFTER_SECONDS + 5);
+        assert_eq!(ask().await.0, 200);
+        assert_eq!(
+            context.queue.sent().len(),
+            2,
+            "a message that may have been lost is sent again"
+        );
+        assert_eq!(ask().await.0, 200);
+        assert_eq!(context.queue.sent().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn finding_2_a_queued_submission_is_on_the_sweep_list() {
+        let context = context();
+        let (id, _) = submit_and_complete(&context, "acme-crm", "1.0.0").await;
+        call(
+            &context,
+            "POST",
+            &complete_path(&id),
+            Some("token-a"),
+            json!({}),
+        )
+        .await;
+        let index: crate::reconcile::SweepIndex =
+            serde_json::from_slice(&context.store.read("publish/sweep/open.json").unwrap())
+                .unwrap();
+        assert_eq!(
+            index
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            [id.as_str()]
+        );
+    }
+
+    #[tokio::test]
+    async fn finding_12_an_upload_nobody_completed_stops_counting_as_open() {
+        let mut context = context();
+        context.limits = RateLimits {
+            open: 2,
+            ..RateLimits::default()
+        };
+        let (_, sha) = tarball();
+        let post = |version: &'static str| {
+            let body = new_submission("acme", "acme-crm", version, &sha, 20);
+            let context = &context;
+            async move {
+                call(
+                    context,
+                    "POST",
+                    "/v1/publish/submissions",
+                    Some("token-a"),
+                    body,
+                )
+                .await
+            }
+        };
+        let (_, one) = post("1.0.0").await;
+        let (_, two) = post("1.0.1").await;
+        assert_eq!(post("1.0.2").await.0, 429, "two uploads are open");
+        for body in [&one, &two] {
+            backdate(
+                &context,
+                body["submission"]["id"].as_str().unwrap(),
+                UPLOAD_ABANDONED_SECONDS + 60,
+            );
+        }
+        assert_eq!(
+            post("1.0.2").await.0,
+            201,
+            "abandoned uploads are not open any more"
         );
     }
 }

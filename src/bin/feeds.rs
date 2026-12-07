@@ -1,5 +1,5 @@
 //! The feeds function (container image, has internet, sees no upload): refreshes the ClamAV databases and the
-//! advisory index in `scan-feeds/`, daily. It fails (and the alarm fires) when a source could not be refreshed;
+//! advisory index in `scan-feeds/`, every 12 hours. It fails (and the alarm fires) when a source could not be refreshed;
 //! what it did store stays, and the scanner treats an old feed as stale.
 
 use std::path::PathBuf;

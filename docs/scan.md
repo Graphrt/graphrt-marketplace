@@ -22,8 +22,10 @@ SQS -> scanner (container, VPC without internet, role graphrt-marketplace-scanne
 S3 event on the pointer -> reconcile (API role) -> submission becomes rejected | pending, note and scan on it,
         audit events appended; the same code runs when a publisher reads a submission that is still scanning
 feeds (container, internet, role graphrt-marketplace-feeds), every 12 hours:
-        freshclam -> scan-feeds/clamav/{main,daily,bytecode}.cvd, OSV npm dump -> scan-feeds/osv-npm.json.gz,
-        scan-feeds/manifest.json (sha256 and time of each file; the scanner trusts only what it names)
+        freshclam -> scan-feeds/clamav/<sha>/{main,daily,bytecode}.cvd, OSV npm dump -> scan-feeds/osv/<sha>-npm.json.gz,
+        scan-feeds/manifest.json (name, key, sha256, time of each file; the scanner trusts only what it names)
+reconcile every 10 minutes (sweep): submissions on publish/sweep/open.json that still wait for a scan, or whose
+        decision was provisional, are decided; a scan that never arrives becomes a review, a late one replaces it
 ```
 
 The scanner's role cannot read `publish/submissions/` (publisher and account metadata) or write submissions, which
@@ -63,9 +65,35 @@ Not in this PR (design sections of later phases): waivers (`scan-waivers.json`),
 suspension and cooldown after repeated rejections, rescans and auto yank, the rate-limit counters in S3 (the limits
 are computed from the account's own submissions, which are all the API can read).
 
+## Review of PR 7
+
+An independent review (findings 1 to 14) changed these points; each has a regression test named `finding_<n>_...`:
+
+- the `dev` flag of a lockfile is the publisher's and `npm ci` installs those packages, so every locked package is
+  matched against the advisories;
+- a scan result that arrives after the 30 minute rule replaces the provisional decision (a `block` rejects a
+  `pending` submission, and is put on the note of one already in review); a scheduled sweep decides what no event
+  will (a scanner killed by memory or time, a message in the dead letter queue); a panic or a missing deadline
+  writes a failed record at once;
+- a shared record of a sha256 is used for another submission only for the same baseline, the same rules and
+  scanner, and while it is under 12 hours old; otherwise the submission gets its own record, and both are written
+  once (`If-None-Match`); the reconcile function follows only the pointer of the submission;
+- feeds: floors on the size of the advisory dump, a canary (`node-ipc@10.1.1` must be malicious), a refusal to
+  shrink by more than 20 percent, ClamAV databases refused when empty, much smaller or older than the one in use,
+  versioned keys (a manifest names files that are never overwritten), HTTPS only with timeouts, a bound on the
+  unpacked size, and a time in the future is stale;
+- the tarball must be the plugin and version that were announced (`submission.mismatch` rejects);
+- asking `complete` again queues once per 5 minutes; an upload nobody completed stops counting as open after an
+  hour; an account's submissions are read 16 at a time;
+- ClamAV encrypted files are a review (`--alert-encrypted`), only `Heuristics.Limits.*` is "incomplete";
+- audit keys include the account and a nonce; the reconcile log names the submission only;
+- alarms: feeds not running (no data is a failure), feeds failed, scanner failed, reconcile failed, sweep not
+  running, dead letters, audit write failed (log metric filter). They notify `AlarmTopicArn` when set; this stack's
+  role cannot create an SNS topic, so the topic comes from github-deploy-roles.
+
 ## Failure behaviour
 
-- A message that cannot be scanned (S3 error) is retried; on the third receive the scanner stores a failed record
+- A message that cannot be scanned (S3 error) is retried (visibility 15 minutes); on the third receive the scanner stores a failed record
   instead (`failure` set), so the submission goes to a human and does not wait in the dead letter queue. A message
   that does not parse is dropped.
 - A submission still `scanning` after 30 minutes with no record is made a review by the next read or reconcile.
@@ -94,7 +122,7 @@ no network, unprivileged user), ClamAV 1.4 with the databases of 2026-12-07 (`ma
 | What | Result |
 |------|--------|
 | `scanner --local` on a two file plugin, all layers, ClamAV databases loaded for the run | 5.2 s |
-| peak memory of the container for two scans (cgroup `memory.peak`) | 960 MiB |
+| peak memory of the container for two scans (cgroup `memory.peak`), databases installed through the production `prepare` path | 1185 MiB |
 | `freshclam` of all three databases from nothing | 15 s |
 | OSV npm dump to index (`all.zip` 223 MB, 233,707 records) | 25 s; 228,486 packages, 236,090 advisories; index 28.8 MB, 2.8 MB gzipped |
 
