@@ -69,7 +69,7 @@ Resources:
             Status: Enabled
             AbortIncompleteMultipartUpload: { DaysAfterInitiation: 2 }
 
-  # The audit bucket (graphrt-marketplace-<account>-audit: Object Lock, governance, one year) is not a resource of this
+  # The audit bucket (export graphrt-marketplace-audit-bucket-name: Object Lock, governance, one year) is not a resource of this
   # stack: it is created once in the github-deploy-roles stack (Graphrt/graphrt-landing-page deploy/aws/ci), so that a
   # rollback of this stack never leaves it behind, and the role that deploys this stack cannot change its policy. The
   # API and reconcile functions append to it with a conditional PutObject (`If-None-Match`), and read nothing back.
@@ -167,7 +167,7 @@ Resources:
           COLLAB_URL: https://collab.graphrt.com
           # Submissions are queued for the scanner and every decision is appended to the audit bucket.
           SCAN_QUEUE_URL: !Ref ScanQueue
-          AUDIT_BUCKET: !Sub graphrt-marketplace-${AWS::AccountId}-audit
+          AUDIT_BUCKET: !ImportValue graphrt-marketplace-audit-bucket-name
           RATE_LIMITS: !Ref RateLimits
           # Cohere Embed Multilingual v3 for POST /v1/search; the role may invoke only that model.
           BEDROCK_REGION: ap-southeast-1
@@ -344,7 +344,7 @@ Resources:
         Variables:
           MARKETPLACE_BUCKET: !Sub graphrt-marketplace-${AWS::AccountId}
           MARKETPLACE_PREFIX: v1/
-          AUDIT_BUCKET: !Sub graphrt-marketplace-${AWS::AccountId}-audit
+          AUDIT_BUCKET: !ImportValue graphrt-marketplace-audit-bucket-name
           RUST_LOG: info
       Events:
         # Every 10 minutes: decides what no event will (a scanner that died, a message in the dead letter queue, a
@@ -607,8 +607,6 @@ Outputs:
     Value: !GetAtt Distribution.DomainName
   DataBucketName:
     Value: !Ref DataBucket
-  AuditBucketName:
-    Value: !Sub graphrt-marketplace-${AWS::AccountId}-audit
   ScanQueueUrl:
     Value: !Ref ScanQueue
   ApiEndpoint:

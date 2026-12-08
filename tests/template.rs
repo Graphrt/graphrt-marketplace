@@ -235,15 +235,15 @@ fn the_scanner_timeout_covers_the_plugin_rules_budget_and_the_queue_outwaits_it(
 #[test]
 fn the_audit_bucket_is_not_a_resource_of_this_stack() {
     // It lives in the github-deploy-roles stack: a rollback of this stack must not leave it behind and the role
-    // that deploys this stack must not hold its policy. The functions name it.
+    // that deploys this stack must not hold its policy. The functions import its name.
     assert!(!TEMPLATE.contains("AWS::S3::BucketPolicy\n    Properties:\n      Bucket: !Ref AuditBucket"));
     assert!(!TEMPLATE.contains("\n  AuditBucket:"));
     assert!(!TEMPLATE.contains("!Ref AuditBucket"));
     assert!(!TEMPLATE.contains("ObjectLock"));
     for function in ["ApiFunction", "ReconcileFunction"] {
         assert!(
-            resource(function).contains("AUDIT_BUCKET: !Sub graphrt-marketplace-${AWS::AccountId}-audit"),
-            "{function} names the audit bucket"
+            resource(function).contains("AUDIT_BUCKET: !ImportValue graphrt-marketplace-audit-bucket-name"),
+            "{function} takes the audit bucket from the roles stack"
         );
     }
 }
