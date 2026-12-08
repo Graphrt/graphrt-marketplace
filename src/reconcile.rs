@@ -57,6 +57,18 @@ pub fn baseline_for(
         .map(|release| BaselineRef {
             name: name.to_owned(),
             version: release.version.clone(),
+            submission: String::new(),
+            // The signed statement may one day carry the sha256 of the upload that was approved; when it does it is
+            // the one to believe, and the record of the publisher's account has to agree with it.
+            upload_sha256: serde_json::from_str::<serde_json::Value>(&release.signed.statement)
+                .ok()
+                .and_then(|statement| {
+                    statement
+                        .pointer("/entry/upload_sha256")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default(),
         })
 }
 
@@ -626,6 +638,7 @@ mod tests {
             failure: None,
             baseline: BaselineOutcome::None,
             diff: None,
+            compare: None,
             report,
         }
     }

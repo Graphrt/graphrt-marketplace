@@ -977,7 +977,7 @@ async fn enqueue<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
     let message = ScanMessage {
         id: submission.id.clone(),
         sha256: submission.sha256.clone(),
-        baseline: baseline_for(snapshot, &submission.name, &submission.publisher),
+        baseline: approved_baseline(context, snapshot, submission).await,
         enqueued_at: now_iso(),
     };
     context.queue.enqueue(&message).await.map_err(|failure| {
@@ -987,6 +987,75 @@ async fn enqueue<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
             "the scan queue is not reachable; ask again in a minute",
         )
     })
+}
+
+/// The last published version of the plugin by this publisher (from the signed catalog) with the upload a person
+/// approved for it: the approved submission of that name and version in the records of the submitter's account. The
+/// registry pins that upload's sha256 (`tarball_sha256`), and the review workflow writes `approved` on the record when
+/// the pull request is merged; nothing a publisher can do gives a record that status. When there is none (the version
+/// was published before uploads were kept, or by another account) `submission` and `upload_sha256` stay empty and
+/// the scan has no baseline.
+async fn approved_baseline<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
+    context: &PublishContext<S, I, Q, A>,
+    snapshot: Option<&Snapshot>,
+    submission: &Submission,
+) -> Option<crate::scan::record::BaselineRef> {
+    let mut base = baseline_for(snapshot, &submission.name, &submission.publisher)?;
+    let key = format!(
+        "publish/accounts/{}.json",
+        sha256_hex(submission.account_id.as_bytes())
+    );
+    let index = match read_json::<S, AccountIndex>(&context.store, &key).await {
+        Ok(Some((index, _))) => index,
+        Ok(None) => return Some(base),
+        Err(_) => {
+            tracing::error!(submission = %submission.id, "the account's submissions cannot be read for the baseline");
+            return Some(base);
+        }
+    };
+    let keys: Vec<String> = index
+        .submissions
+        .iter()
+        .map(|id| submission_key(id))
+        .collect();
+    let mut approved: Vec<Submission> = Vec::new();
+    for chunk in keys.chunks(16) {
+        let batch = futures::future::join_all(
+            chunk
+                .iter()
+                .map(|key| read_json::<S, Submission>(&context.store, key)),
+        )
+        .await;
+        approved.extend(
+            batch
+                .into_iter()
+                .filter_map(|read| read.ok().flatten())
+                .map(|(record, _)| record)
+                .filter(|record| {
+                    record.status == Status::Approved
+                        && record.name == base.name
+                        && record.version == base.version
+                        && record.publisher == submission.publisher
+                }),
+        );
+    }
+    // One approved submission of this version, or several of the same bytes. Anything else is not guessed at.
+    let mut shas: Vec<&str> = approved
+        .iter()
+        .map(|record| record.sha256.as_str())
+        .collect();
+    shas.sort_unstable();
+    shas.dedup();
+    if let [sha] = shas.as_slice()
+        && (base.upload_sha256.is_empty() || base.upload_sha256 == *sha)
+        && let Some(record) = approved.iter().find(|record| record.sha256 == *sha)
+    {
+        base.upload_sha256 = (*sha).to_owned();
+        base.submission = record.id.clone();
+    } else {
+        base.upload_sha256 = String::new();
+    }
+    Some(base)
 }
 
 #[cfg(test)]
@@ -1494,6 +1563,7 @@ mod tests {
             failure: None,
             baseline: BaselineOutcome::None,
             diff: None,
+            compare: None,
             report,
         };
         context
@@ -1807,5 +1877,163 @@ mod tests {
         );
         assert!(after.requeued_at.is_some());
         let _ = queued;
+    }
+
+    // ---- The upload a person approved, as the baseline of an update ----
+
+    /// A catalog that has published `acme-crm` 1.0.0 by the publisher `acme` (statement entry `extra` added).
+    async fn catalog_with(extra: Value) -> crate::catalog::Snapshot {
+        use crate::catalog::{fixtures::*, load};
+        let mut entry = json!({"source": "community", "publisher_slug": "acme"});
+        if let (Some(target), Some(source)) = (entry.as_object_mut(), extra.as_object()) {
+            for (key, value) in source {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        let entry = plugin_entry("acme-crm", "1.0.0", entry);
+        let versions = [Version {
+            kind: Kind::Plugin,
+            name: "acme-crm",
+            version: "1.0.0",
+            entry,
+        }];
+        load(&store_with(&versions, 1), None)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Submits `version` (uploaded), completes it with `snapshot` and returns its id and what was queued for it.
+    async fn complete_with(
+        context: &TestContext,
+        snapshot: Option<&crate::catalog::Snapshot>,
+        version: &str,
+        sha: &str,
+    ) -> (String, Option<crate::scan::record::BaselineRef>) {
+        let (_, body) = call(
+            context,
+            "POST",
+            "/v1/publish/submissions",
+            Some("token-a"),
+            new_submission("acme", "acme-crm", version, sha, 20),
+        )
+        .await;
+        let id = body["submission"]["id"].as_str().unwrap().to_owned();
+        context.store.insert(&upload_key(&id), tarball().0);
+        let authorization = Some("Bearer token-a".to_owned());
+        let response = handle(
+            context,
+            snapshot,
+            "POST",
+            &complete_path(&id),
+            authorization.as_deref(),
+            b"{}",
+        )
+        .await;
+        assert_eq!(response.status, 200, "{}", response.body_text());
+        let sent = context
+            .queue
+            .sent()
+            .into_iter()
+            .rev()
+            .find(|message| message.id == id)
+            .unwrap();
+        (id, sent.baseline)
+    }
+
+    fn rewrite(context: &TestContext, id: &str, change: impl Fn(&mut Submission)) {
+        let key = submission_key(id);
+        let mut record: Submission =
+            serde_json::from_slice(&context.store.read(&key).unwrap()).unwrap();
+        change(&mut record);
+        context
+            .store
+            .insert(&key, serde_json::to_vec(&record).unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_baseline_of_an_update_is_the_approved_upload_of_the_published_version() {
+        let context = context();
+        let snapshot = catalog_with(json!({})).await;
+        let (_, sha) = tarball();
+        // First submission of the plugin: nothing is published by this publisher yet, so no baseline.
+        let (first, baseline) = complete_with(&context, None, "1.0.0", &sha).await;
+        assert!(baseline.is_none());
+        // The version is in the catalog but no approved submission is known (pending): the names are there, the
+        // upload is not, and the scan will say there is no baseline.
+        let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.1", &sha).await;
+        let baseline = baseline.unwrap();
+        assert_eq!(
+            (
+                baseline.version.as_str(),
+                baseline.submission.as_str(),
+                baseline.upload_sha256.as_str()
+            ),
+            ("1.0.0", "", "")
+        );
+        // The review workflow approved it (the only thing that writes that status): now it is the baseline.
+        rewrite(&context, &first, |record| record.status = Status::Approved);
+        let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.2", &sha).await;
+        let baseline = baseline.unwrap();
+        assert_eq!(
+            (baseline.name.as_str(), baseline.version.as_str()),
+            ("acme-crm", "1.0.0")
+        );
+        assert_eq!((baseline.submission, baseline.upload_sha256), (first, sha));
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_or_contradicted_approval_is_no_baseline() {
+        let (_, sha) = tarball();
+        let other = "c".repeat(64);
+        // Two approved submissions of 1.0.0 with different bytes are not guessed at; the same bytes twice are fine.
+        let context = context();
+        let snapshot = catalog_with(json!({})).await;
+        let (a, _) = complete_with(&context, None, "0.9.0", &sha).await;
+        let (b, _) = complete_with(&context, None, "0.9.1", &sha).await;
+        for id in [&a, &b] {
+            rewrite(&context, id, |record| {
+                record.status = Status::Approved;
+                record.version = "1.0.0".to_owned();
+            });
+        }
+        let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.1", &sha).await;
+        assert_eq!(baseline.unwrap().upload_sha256, sha, "the same bytes twice");
+        rewrite(&context, &b, |record| record.sha256 = other.clone());
+        let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.2", &sha).await;
+        assert_eq!(
+            baseline.unwrap().upload_sha256,
+            "",
+            "two different uploads approved for one version"
+        );
+
+        // The signed statement may carry the upload's sha256: when it does it has to agree.
+        let context = self::context();
+        let (approved, _) = complete_with(&context, None, "0.9.0", &sha).await;
+        rewrite(&context, &approved, |record| {
+            record.status = Status::Approved;
+            record.version = "1.0.0".to_owned();
+        });
+        let agreeing = catalog_with(json!({"upload_sha256": sha})).await;
+        let (_, baseline) = complete_with(&context, Some(&agreeing), "1.0.1", &sha).await;
+        assert_eq!(baseline.unwrap().upload_sha256, sha);
+        let contradicting = catalog_with(json!({"upload_sha256": other})).await;
+        let (_, baseline) = complete_with(&context, Some(&contradicting), "1.0.2", &sha).await;
+        assert_eq!(
+            baseline.unwrap().upload_sha256,
+            "",
+            "the record of the account contradicts the signed statement"
+        );
+
+        // Another publisher's submission of that name and version is not this publisher's baseline.
+        let context = self::context();
+        let (foreign, _) = complete_with(&context, None, "0.9.0", &sha).await;
+        rewrite(&context, &foreign, |record| {
+            record.status = Status::Approved;
+            record.version = "1.0.0".to_owned();
+            record.publisher = "someone-else".to_owned();
+        });
+        let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.1", &sha).await;
+        assert_eq!(baseline.unwrap().submission, "");
     }
 }

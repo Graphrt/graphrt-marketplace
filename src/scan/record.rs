@@ -38,16 +38,20 @@ pub fn upload_key(submission_id: &str) -> String {
     format!("publish/uploads/{submission_id}.tar.gz")
 }
 
-/// Where a published tarball of a third-party plugin is mirrored (written by graphrt-plugins' release).
-pub fn published_tarball_key(name: &str, version: &str) -> String {
-    format!("blobs/tarballs/{name}-{version}.tar.gz")
-}
-
-/// The last published version of the plugin by the same publisher: the base of "permissions grew" (design D-5).
+/// The last published version of the plugin by the same publisher: the base of "permissions grew" (design D-5) and
+/// of the comparison. What a person approved is the publisher's **upload** (the registry pins its `tarball_sha256`),
+/// which has the shape of a new submission; the canonical repack that is served adds checksums and drops the tests,
+/// so it is not what an update is compared with. `submission` and `upload_sha256` name that upload: the approved
+/// submission of this name and version, found by the API in the records of the publisher's account. Both are empty
+/// when there is none (a version published before uploads were kept): the scan then has no baseline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaselineRef {
     pub name: String,
     pub version: String,
+    #[serde(default)]
+    pub submission: String,
+    #[serde(default)]
+    pub upload_sha256: String,
 }
 
 /// The queue message. The API Lambda writes it; the scanner treats every field as input to validate.
@@ -105,6 +109,19 @@ impl FeedsManifest {
     }
 }
 
+/// Where the report of an approved upload is kept when it was made by a new scan of that upload (the record of its
+/// own submission is from an older engine, or from feeds that were stale). Written once (`If-None-Match`); it is the
+/// result of a scan, not an approval.
+pub fn baseline_key(approved_sha256: &str) -> String {
+    format!("publish/scans/baselines/{approved_sha256}.json")
+}
+
+/// The same for a baseline scan that cannot be the shared one (the shared one is older than the feeds allow, or was
+/// made for other feeds).
+pub fn baseline_submission_key(approved_sha256: &str, submission_id: &str) -> String {
+    format!("publish/scans/baselines/{approved_sha256}-{submission_id}.json")
+}
+
 /// How the comparison with the last published version went.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -114,6 +131,16 @@ pub enum BaselineOutcome {
     Compared {
         name: String,
         version: String,
+        /// sha256 of the approved upload (the `tarball_sha256` of the registry), not of the repack that is served.
+        #[serde(default)]
+        approved_sha256: Option<String>,
+        /// Where the report of the approved version comes from: `approved_scan` (the record the scanner wrote when it
+        /// was submitted) or `rescan_of_approved_upload` (a new scan of that upload, a result and not an approval).
+        #[serde(default)]
+        source: Option<String>,
+        /// The record of that report.
+        #[serde(default)]
+        record_key: Option<String>,
     },
     /// There is a published version but its tarball could not be read or scanned.
     Unavailable {
@@ -140,6 +167,17 @@ pub struct Layers {
     pub osv: bool,
 }
 
+/// How the new version compares with the last published one: exactly what the review queue of graphrt-plugins reads
+/// (`docs/scan-record-compare.md` there). Absent on a first submission and when the published version could not be
+/// compared; never half written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Compare {
+    /// sha256 of the published tarball the approved report is about.
+    pub approved_sha256: String,
+    /// The engine's `Comparison` (schema 1), unchanged.
+    pub comparison: serde_json::Value,
+}
+
 /// The full result for one tarball.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanRecord {
@@ -157,6 +195,9 @@ pub struct ScanRecord {
     pub baseline: BaselineOutcome,
     #[serde(default)]
     pub diff: Option<DiffStats>,
+    /// What changed against the last published version, for the review queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare: Option<Compare>,
     /// The crate's report with the findings of the service layers (ClamAV, YARA, OSV, typosquat, diff) added.
     pub report: ScanReport,
 }
@@ -182,6 +223,7 @@ impl ScanRecord {
             failure: Some(why.to_owned()),
             baseline: BaselineOutcome::None,
             diff: None,
+            compare: None,
             report: ScanReport::empty(sha256),
         }
     }

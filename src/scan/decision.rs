@@ -379,10 +379,14 @@ mod tests {
             },
             failure: None,
             baseline: BaselineOutcome::Compared {
+                approved_sha256: None,
+                source: None,
+                record_key: None,
                 name: "acme-crm".into(),
                 version: "1.0.0".into(),
             },
             diff: None,
+            compare: None,
             report,
         }
     }
