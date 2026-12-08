@@ -189,19 +189,8 @@ Where the approved report comes from, in this order (`baseline.source`, `baselin
    (what is new and what is inherited cannot be told apart with a stale feed), nor a record too large for the review
    queue (7 MiB: the comparison goes first, then the file records, and the record says so). Nothing here publishes.
 
-Retention of uploads (lifecycle rules in `template.yaml`, tested):
-
-- the presigned upload goes to `v1/publish/incoming/<id>.tar.gz`; `complete` checks its size and sha256 and only then
-  copies it to `v1/publish/uploads/<id>.tar.gz`, the one place the scanner reads. An upload that is never completed
-  stays in `incoming/` and expires after 90 days (a noncurrent version of it 90 days after that);
-- when a submission is rejected, reconcile moves its upload to `v1/publish/uploads-rejected/<id>.tar.gz` (the record's
-  `upload_key` says where it is), where it expires after 90 days. Best effort: if the role may not write there or
-  delete from `uploads/` the rejection still stands and the upload stays (needs `PutObject` on `uploads-rejected/*`
-  and `DeleteObject` on `uploads/*` for the reconcile role);
-- what is published stays in `uploads/` with no expiry (it is the baseline of an update, and it is what a rescan of an
-  old record reads). A submission rejected later by the review workflow (a closed pull request) keeps its upload there:
-  the workflow does not move it.
-
+Uploads are kept at `v1/publish/uploads/<submission>.tar.gz`: nothing deletes them (no lifecycle rule expires current
+versions, the publish role has no delete, `NoncurrentVersionExpiration` of 90 days only touches replaced versions).
 Versions published before this scanner have their upload at `publish/submissions/<id>.tar.gz` (not readable by the
 scanner) and no record: their first update is reviewed in full, the next ones have a baseline.
 

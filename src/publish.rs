@@ -693,7 +693,7 @@ async fn create_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
     let url = context
         .store
         .presign_put(
-            &crate::scan::record::incoming_key(&submission.id),
+            &upload_key(&submission.id),
             submission.size_bytes,
             &checksum,
             UPLOAD_EXPIRES,
@@ -865,46 +865,30 @@ async fn complete_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
         }
         _ => return Ok(ok(200, json!(submission))),
     }
-    // Where the upload is: `incoming/` (the presigned URL goes there; it is copied to `uploads/` below, once it is
-    // checked), `uploads/` (an upload of before this, or one that was copied and asked about again) or the old
-    // place of before the scan existed.
-    let incoming = crate::scan::record::incoming_key(id);
-    let mut from_incoming = false;
     let info = match context
         .store
-        .head(&incoming)
+        .head(&upload_key(id))
         .await
         .map_err(|failure| error(503, failure.to_string()))?
     {
-        Some(info) => {
-            from_incoming = true;
-            Some(info)
-        }
-        None => match context
-            .store
-            .head(&upload_key(id))
-            .await
-            .map_err(|failure| error(503, failure.to_string()))?
-        {
-            Some(info) => Some(info),
-            // An upload whose presigned URL was issued before the scan existed went to the old place: bring it over.
-            None => {
-                let copied = context
+        Some(info) => Some(info),
+        // An upload whose presigned URL was issued before the scan existed went to the old place: bring it over.
+        None => {
+            let copied = context
+                .store
+                .copy(&legacy_upload_key(id), &upload_key(id))
+                .await
+                .map_err(|failure| error(503, failure.to_string()))?;
+            if copied {
+                context
                     .store
-                    .copy(&legacy_upload_key(id), &upload_key(id))
+                    .head(&upload_key(id))
                     .await
-                    .map_err(|failure| error(503, failure.to_string()))?;
-                if copied {
-                    context
-                        .store
-                        .head(&upload_key(id))
-                        .await
-                        .map_err(|failure| error(503, failure.to_string()))?
-                } else {
-                    None
-                }
+                    .map_err(|failure| error(503, failure.to_string()))?
+            } else {
+                None
             }
-        },
+        }
     };
     let expected = hex::decode(&submission.sha256)
         .map(|digest| base64::engine::general_purpose::STANDARD.encode(digest))
@@ -921,16 +905,6 @@ async fn complete_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
             ));
         }
         Some(_) => {}
-    }
-    // Checked: only now is it where the scanner reads. (A copy of what was asked for, nothing else.)
-    if from_incoming
-        && !context
-            .store
-            .copy(&incoming, &upload_key(id))
-            .await
-            .map_err(|failure| error(503, failure.to_string()))?
-    {
-        return Err(error(409, "the tarball is not uploaded yet"));
     }
     let queued = Submission {
         status: Status::Scanning,
@@ -2067,92 +2041,6 @@ mod tests {
         });
         let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.1", &sha).await;
         assert_eq!(baseline.unwrap().submission, "");
-    }
-
-    // ---- Retention of uploads ----
-
-    #[tokio::test]
-    async fn an_upload_goes_to_incoming_and_is_copied_to_uploads_when_it_is_complete_and_right() {
-        let context = context();
-        let (bytes, sha) = tarball();
-        let (_, body) = call(
-            &context,
-            "POST",
-            "/v1/publish/submissions",
-            Some("token-a"),
-            new_submission("acme", "acme-crm", "1.0.0", &sha, bytes.len()),
-        )
-        .await;
-        let id = body["submission"]["id"].as_str().unwrap().to_owned();
-        assert!(
-            body["upload"]["url"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("publish/incoming/{id}")),
-            "{}",
-            body["upload"]["url"]
-        );
-        // Wrong bytes: not copied, so the scanner never reads them.
-        context.store.insert(
-            &crate::scan::record::incoming_key(&id),
-            b"something else here!".to_vec(),
-        );
-        let (status, _) = call(
-            &context,
-            "POST",
-            &complete_path(&id),
-            Some("token-a"),
-            json!({}),
-        )
-        .await;
-        assert_eq!(status, 409);
-        assert!(context.store.read(&upload_key(&id)).is_none());
-        // The right bytes: copied, and the incoming one stays for the lifecycle rule.
-        context
-            .store
-            .insert(&crate::scan::record::incoming_key(&id), bytes.clone());
-        let (status, body) = call(
-            &context,
-            "POST",
-            &complete_path(&id),
-            Some("token-a"),
-            json!({}),
-        )
-        .await;
-        assert_eq!(
-            (status, body["status"].as_str()),
-            (200, Some("scanning")),
-            "{body}"
-        );
-        assert_eq!(context.store.read(&upload_key(&id)).unwrap(), bytes);
-        assert!(
-            context
-                .store
-                .read(&crate::scan::record::incoming_key(&id))
-                .is_some()
-        );
-    }
-
-    #[tokio::test]
-    async fn an_upload_that_is_never_completed_is_only_in_incoming() {
-        let context = context();
-        let (bytes, sha) = tarball();
-        let (_, body) = call(
-            &context,
-            "POST",
-            "/v1/publish/submissions",
-            Some("token-a"),
-            new_submission("acme", "acme-crm", "1.0.0", &sha, bytes.len()),
-        )
-        .await;
-        let id = body["submission"]["id"].as_str().unwrap().to_owned();
-        context
-            .store
-            .insert(&crate::scan::record::incoming_key(&id), bytes);
-        assert!(
-            context.store.read(&upload_key(&id)).is_none(),
-            "nothing the scanner reads"
-        );
     }
 
     #[tokio::test]

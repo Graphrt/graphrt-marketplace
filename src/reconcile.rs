@@ -13,9 +13,7 @@ use crate::publish::{
 use crate::scan::decision::{
     Decision, Outcome, PublisherFacts, Thresholds, decide, note_for, summarize,
 };
-use crate::scan::record::{
-    BaselineRef, FeedState, Layers, ScanPointer, ScanRecord, rejected_upload_key,
-};
+use crate::scan::record::{BaselineRef, FeedState, Layers, ScanPointer, ScanRecord};
 use crate::store::{PublishStore, WriteCondition, WriteError};
 
 /// A submission that has waited this long for its scan record becomes a review.
@@ -204,7 +202,7 @@ pub async fn reconcile_submission<S: PublishStore, A: AuditSink>(
             format!("The scan finished late and found problems, do not merge. {note} | {earlier}");
         note = note.chars().take(500).collect();
     }
-    let mut decided = Submission {
+    let decided = Submission {
         status,
         updated_at: crate::clock::iso_from_unix(now_unix),
         note: Some(note),
@@ -212,23 +210,6 @@ pub async fn reconcile_submission<S: PublishStore, A: AuditSink>(
         scan: Some(summary.clone()),
         ..submission
     };
-    // The upload of a rejected submission is moved out of `uploads/` (which keeps what may become a baseline) to a
-    // prefix that expires after 90 days. The copy comes first and the record names where the upload is; the original
-    // is deleted after the record is written. Best effort: without leave to write or delete there, the rejection
-    // stands and the upload stays where it was.
-    let mut moved = false;
-    if decided.status == Status::Rejected {
-        match store.copy(&upload_key(id), &rejected_upload_key(id)).await {
-            Ok(true) => {
-                moved = true;
-                decided.upload_key = Some(rejected_upload_key(id));
-            }
-            Ok(false) => {}
-            Err(failure) => {
-                tracing::warn!(%failure, submission = id, "the upload of a rejected submission was not moved")
-            }
-        }
-    }
     let bytes = serde_json::to_vec(&decided)
         .map_err(|failure| ReconcileError::Storage(failure.to_string()))?;
     match store
@@ -238,9 +219,6 @@ pub async fn reconcile_submission<S: PublishStore, A: AuditSink>(
         Ok(()) => {}
         Err(WriteError::Conflict { .. }) => return Err(ReconcileError::Conflict),
         Err(failure) => return Err(ReconcileError::Storage(failure.to_string())),
-    }
-    if moved && let Err(failure) = store.delete(&upload_key(id)).await {
-        tracing::warn!(%failure, submission = id, "the original upload of a rejected submission was not deleted");
     }
     // The review workflow of graphrt-plugins still reads the archive where the API used to keep it. Until it reads
     // `upload_key` of the record, a copy stays there for what goes to a human (the scanner never reads that path).
@@ -1536,56 +1514,5 @@ mod tests {
         .await;
         assert!(outcome.is_err());
         assert_eq!(stored(&store).status, Status::Scanning);
-    }
-
-    // ---- Retention of uploads ----
-
-    #[tokio::test]
-    async fn the_upload_of_a_rejected_submission_is_moved_and_the_record_says_where() {
-        let (store, audit) = setup(Status::Scanning, Some(blocked()));
-        run(&store, &audit, NOW).await.unwrap();
-        let after = stored(&store);
-        assert_eq!(after.status, Status::Rejected);
-        assert_eq!(
-            after.upload_key.as_deref(),
-            Some(rejected_upload_key("20261207-abc").as_str())
-        );
-        assert_eq!(
-            store.read(&rejected_upload_key("20261207-abc")).unwrap(),
-            b"tarball"
-        );
-        assert!(
-            store.read(&upload_key("20261207-abc")).is_none(),
-            "moved, not copied"
-        );
-        assert!(store.read(&legacy_upload_key("20261207-abc")).is_none());
-    }
-
-    #[tokio::test]
-    async fn what_goes_to_a_human_keeps_its_upload_where_the_baseline_looks() {
-        let (store, audit) = setup(Status::Scanning, Some(record(Vec::new())));
-        run(&store, &audit, NOW).await.unwrap();
-        let after = stored(&store);
-        assert_eq!(after.status, Status::Pending);
-        assert_eq!(
-            after.upload_key.as_deref(),
-            Some(upload_key("20261207-abc").as_str())
-        );
-        assert!(store.read(&upload_key("20261207-abc")).is_some());
-        assert!(store.read(&rejected_upload_key("20261207-abc")).is_none());
-    }
-
-    #[tokio::test]
-    async fn a_rejection_stands_when_the_upload_cannot_be_moved() {
-        let (store, audit) = setup(Status::Scanning, Some(blocked()));
-        // The upload is not there to copy (or the role may not): the decision is still made.
-        store.delete(&upload_key("20261207-abc")).await.unwrap();
-        run(&store, &audit, NOW).await.unwrap();
-        let after = stored(&store);
-        assert_eq!(after.status, Status::Rejected);
-        assert_eq!(
-            after.upload_key.as_deref(),
-            Some(upload_key("20261207-abc").as_str())
-        );
     }
 }
