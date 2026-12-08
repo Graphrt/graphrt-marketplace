@@ -178,8 +178,7 @@ jobs:
             --capabilities CAPABILITY_AUTO_EXPAND \
             --no-confirm-changeset \
             --no-fail-on-empty-changeset \
-            --image-repositories "ScannerFunction=$SCANNER_REPOSITORY" \
-            --image-repositories "FeedsFunction=$SCANNER_REPOSITORY" \
+            --image-repository "$SCANNER_REPOSITORY" \
             "${parameters[@]}" \
             --tags "app=graphrt-marketplace" "version=$VERSION"
 
