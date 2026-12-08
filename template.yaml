@@ -69,47 +69,10 @@ Resources:
             Status: Enabled
             AbortIncompleteMultipartUpload: { DaysAfterInitiation: 2 }
 
-  # Audit log: one object per event, written by the API and reconcile functions with a conditional PutObject that
-  # cannot replace anything, kept under Object Lock (governance, one year). No role in this stack may read it back,
-  # overwrite it or bypass the lock (github-deploy-roles denies those).
-  AuditBucket:
-    Type: AWS::S3::Bucket
-    DeletionPolicy: Retain
-    UpdateReplacePolicy: Retain
-    Properties:
-      BucketName: !Sub graphrt-marketplace-${AWS::AccountId}-audit
-      ObjectLockEnabled: true
-      ObjectLockConfiguration:
-        ObjectLockEnabled: Enabled
-        Rule:
-          DefaultRetention: { Mode: GOVERNANCE, Days: 365 }
-      VersioningConfiguration:
-        Status: Enabled
-      PublicAccessBlockConfiguration:
-        BlockPublicAcls: true
-        BlockPublicPolicy: true
-        IgnorePublicAcls: true
-        RestrictPublicBuckets: true
-      OwnershipControls:
-        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
-      BucketEncryption:
-        ServerSideEncryptionConfiguration:
-          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
-
-  AuditBucketPolicy:
-    Type: AWS::S3::BucketPolicy
-    Properties:
-      Bucket: !Ref AuditBucket
-      PolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Sid: HttpsOnly
-            Effect: Deny
-            Principal: '*'
-            Action: s3:*
-            Resource: [!GetAtt AuditBucket.Arn, !Sub '${AuditBucket.Arn}/*']
-            Condition:
-              Bool: { aws:SecureTransport: 'false' }
+  # The audit bucket (export graphrt-marketplace-audit-bucket-name: Object Lock, governance, one year) is not a resource of this
+  # stack: it is created once in the github-deploy-roles stack (Graphrt/graphrt-landing-page deploy/aws/ci), so that a
+  # rollback of this stack never leaves it behind, and the role that deploys this stack cannot change its policy. The
+  # API and reconcile functions append to it with a conditional PutObject (`If-None-Match`), and read nothing back.
 
   DataBucketPolicy:
     Type: AWS::S3::BucketPolicy
@@ -204,7 +167,7 @@ Resources:
           COLLAB_URL: https://collab.graphrt.com
           # Submissions are queued for the scanner and every decision is appended to the audit bucket.
           SCAN_QUEUE_URL: !Ref ScanQueue
-          AUDIT_BUCKET: !Ref AuditBucket
+          AUDIT_BUCKET: !ImportValue graphrt-marketplace-audit-bucket-name
           RATE_LIMITS: !Ref RateLimits
           # Cohere Embed Multilingual v3 for POST /v1/search; the role may invoke only that model.
           BEDROCK_REGION: ap-southeast-1
@@ -381,7 +344,7 @@ Resources:
         Variables:
           MARKETPLACE_BUCKET: !Sub graphrt-marketplace-${AWS::AccountId}
           MARKETPLACE_PREFIX: v1/
-          AUDIT_BUCKET: !Ref AuditBucket
+          AUDIT_BUCKET: !ImportValue graphrt-marketplace-audit-bucket-name
           RUST_LOG: info
       Events:
         # Every 10 minutes: decides what no event will (a scanner that died, a message in the dead letter queue, a
@@ -644,8 +607,6 @@ Outputs:
     Value: !GetAtt Distribution.DomainName
   DataBucketName:
     Value: !Ref DataBucket
-  AuditBucketName:
-    Value: !Ref AuditBucket
   ScanQueueUrl:
     Value: !Ref ScanQueue
   ApiEndpoint:
