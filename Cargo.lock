@@ -1699,7 +1699,7 @@ dependencies = [
 
 [[package]]
 name = "graphrt-marketplace"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aws-config",
  "aws-sdk-bedrockruntime",
@@ -1730,7 +1730,7 @@ dependencies = [
 [[package]]
 name = "graphrt-plugin-scan"
 version = "0.12.1"
-source = "git+https://github.com/Graphrt/graphrt?rev=8174833dfa6ddd11b7870930ff1ce1fc717eb285#8174833dfa6ddd11b7870930ff1ce1fc717eb285"
+source = "git+https://github.com/Graphrt/graphrt?rev=1b1e546f468c2c8d00fe8a92b8da24a3206a2c9d#1b1e546f468c2c8d00fe8a92b8da24a3206a2c9d"
 dependencies = [
  "flate2",
  "oxc_allocator",
