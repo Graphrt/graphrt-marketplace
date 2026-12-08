@@ -38,6 +38,19 @@ pub fn upload_key(submission_id: &str) -> String {
     format!("publish/uploads/{submission_id}.tar.gz")
 }
 
+/// Where the presigned upload of a submission goes. `complete` checks it and copies it to `publish/uploads/`; one
+/// that is never completed stays here and expires (lifecycle, 90 days), and the scanner never reads this prefix.
+pub fn incoming_key(submission_id: &str) -> String {
+    format!("publish/incoming/{submission_id}.tar.gz")
+}
+
+/// Where the upload of a rejected submission is moved to, and expires (lifecycle, 90 days). The uploads of versions
+/// that were published stay in `publish/uploads/` for as long as they are published: they are what an update is
+/// compared with.
+pub fn rejected_upload_key(submission_id: &str) -> String {
+    format!("publish/uploads-rejected/{submission_id}.tar.gz")
+}
+
 /// The last published version of the plugin by the same publisher: the base of "permissions grew" (design D-5) and
 /// of the comparison. What a person approved is the publisher's **upload** (the registry pins its `tarball_sha256`),
 /// which has the shape of a new submission; the canonical repack that is served adds checksums and drops the tests,

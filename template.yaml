@@ -68,6 +68,18 @@ Resources:
           - Id: abort-incomplete-uploads
             Status: Enabled
             AbortIncompleteMultipartUpload: { DaysAfterInitiation: 2 }
+          # Uploads that were never completed (the presigned URL writes to incoming/, `complete` copies what it
+          # checked to uploads/) and uploads of rejected submissions (moved by reconcile) do not stay: 90 days. The
+          # uploads of what is published stay in uploads/, they are what an update is compared with. With versioning
+          # the replaced versions then go after the 90 days of expire-old-versions.
+          - Id: expire-incoming-uploads
+            Status: Enabled
+            Prefix: v1/publish/incoming/
+            ExpirationInDays: 90
+          - Id: expire-rejected-uploads
+            Status: Enabled
+            Prefix: v1/publish/uploads-rejected/
+            ExpirationInDays: 90
 
   # The audit bucket (export graphrt-marketplace-audit-bucket-name: Object Lock, governance, one year) is not a resource of this
   # stack: it is created once in the github-deploy-roles stack (Graphrt/graphrt-landing-page deploy/aws/ci), so that a

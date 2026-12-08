@@ -251,3 +251,27 @@ fn the_audit_bucket_is_not_a_resource_of_this_stack() {
         );
     }
 }
+
+#[test]
+fn uploads_that_were_never_completed_or_were_rejected_expire_and_the_rest_stays() {
+    let bucket = resource("DataBucket");
+    for (id, prefix) in [
+        ("expire-incoming-uploads", "v1/publish/incoming/"),
+        ("expire-rejected-uploads", "v1/publish/uploads-rejected/"),
+    ] {
+        let at = bucket
+            .find(&format!("Id: {id}"))
+            .unwrap_or_else(|| panic!("no rule {id}"));
+        let rule: String = bucket[at..].lines().take(5).collect::<Vec<_>>().join("\n");
+        assert!(rule.contains(&format!("Prefix: {prefix}")), "{rule}");
+        assert!(rule.contains("ExpirationInDays: 90"), "{rule}");
+    }
+    // What stays: nothing expires uploads/ (the baseline of an update), the records, the scans or the feeds.
+    assert!(!bucket.contains("Prefix: v1/publish/uploads/"));
+    assert!(!bucket.contains("Prefix: v1/publish/submissions/"));
+    assert!(!bucket.contains("Prefix: v1/publish/scans/"));
+    assert!(
+        bucket.contains("Id: expire-old-versions"),
+        "the rule that was there stays"
+    );
+}

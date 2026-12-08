@@ -200,6 +200,10 @@ pub trait PublishStore: Send + Sync {
     /// Copies an object inside the bucket (the role may read `v1/*` and write `v1/publish/*`). `Ok(false)` when
     /// the source is missing.
     fn copy(&self, from: &str, to: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// Deletes an object (the role may delete only where it was given leave to). `Ok(false)` when this store cannot.
+    fn delete(&self, _key: &str) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        async { Ok(false) }
+    }
     /// A URL that accepts one `PUT` of exactly `size` bytes with this base64 sha256, for `expires`.
     fn presign_put(
         &self,
@@ -304,6 +308,21 @@ impl PublishStore for S3Store {
                 message: aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
             }),
         }
+    }
+
+    async fn delete(&self, key: &str) -> Result<bool, StoreError> {
+        let full_key = format!("{}{}", self.prefix, key);
+        self.client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(&full_key)
+            .send()
+            .await
+            .map(|_| true)
+            .map_err(|error| StoreError::Read {
+                key: full_key,
+                message: aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
+            })
     }
 
     async fn copy(&self, from: &str, to: &str) -> Result<bool, StoreError> {
@@ -441,6 +460,15 @@ impl PublishStore for SharedMemoryStore {
                 base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&bytes)),
             ),
         }))
+    }
+
+    async fn delete(&self, key: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .objects
+            .lock()
+            .ok()
+            .and_then(|mut objects| objects.remove(key))
+            .is_some())
     }
 
     async fn copy(&self, from: &str, to: &str) -> Result<bool, StoreError> {
