@@ -103,6 +103,8 @@ An independent review (findings 1 to 14) changed these points; each has a regres
   scanner builds its AWS configuration from the Lambda environment alone (`store::scanner_sdk_config`: region and
   credentials from the environment, no IMDS, no STS, no other endpoint). Tests: the SDK's request goes to the
   regional virtual host name for every key.
+- The audit bucket `graphrt-marketplace-<account>-audit` is created in the github-deploy-roles stack, not here (a
+  rollback of this stack must not leave it behind; the deploying role must not hold its policy).
 - **feeds** has no queue access. **API, publish and cfn-exec** are denied writing scan records; the bucket policy of
   this stack (`ScanRecordsOnlyScanner`, `ScanRecordsWriteOnce`) denies it to every other principal and to a write
   without `If-None-Match`.
