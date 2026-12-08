@@ -1066,6 +1066,17 @@ async fn approved_baseline<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
         for loaded in batch {
             match loaded {
                 Ok(Loaded::Absent) => {}
+                // A status this version does not know, on the very version of the baseline: it could be a second
+                // approved upload of it (a newer version wrote it), the same as a record that cannot be parsed.
+                Ok(Loaded::Record(record))
+                    if record.status == Status::Unknown
+                        && record.name == base.name
+                        && record.version == base.version =>
+                {
+                    tracing::error!(submission = %submission.id, "a record of an unknown status names the version of the baseline");
+                    base.upload_sha256 = String::new();
+                    return Some(base);
+                }
                 Ok(Loaded::Record(record)) => {
                     if record.status == Status::Approved
                         && record.name == base.name
@@ -2136,6 +2147,27 @@ mod tests {
         let read: Submission = serde_json::from_slice(&context.store.read(&key).unwrap()).unwrap();
         assert_eq!(read.status, Status::Unknown);
         assert!(!read.status.is_open());
+        // A record of a status from the future that names this very version of the baseline could be a second approved
+        // upload of it: no baseline, as for a record that cannot be parsed.
+        {
+            let context = self::context();
+            let (a, _) = complete_with(&context, None, "0.9.0", &sha).await;
+            let (b, _) = complete_with(&context, None, "0.9.1", &sha).await;
+            rewrite(&context, &a, |record| {
+                record.status = Status::Approved;
+                record.version = "1.0.0".to_owned();
+            });
+            let key = submission_key(&b);
+            let mut record: Value =
+                serde_json::from_slice(&context.store.read(&key).unwrap()).unwrap();
+            record["status"] = json!("future_status");
+            record["version"] = json!("1.0.0");
+            context
+                .store
+                .insert(&key, serde_json::to_vec(&record).unwrap());
+            let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.1", &sha).await;
+            assert_eq!(baseline.unwrap().upload_sha256, "");
+        }
         // A new submission of the account is accepted (it was a 500)...
         let (status, body) = call(
             &context,

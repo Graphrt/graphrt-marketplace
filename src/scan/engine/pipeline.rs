@@ -601,7 +601,7 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
                 (record, key, "approved_scan")
             }
             _ => {
-                let shared = baseline_key(sha256);
+                let shared = baseline_key(sha256, rules::ENGINE_REV);
                 match self.read_record(&shared).await? {
                     Some(existing) if self.reusable_baseline(&existing, sha256) => {
                         (existing, shared, "rescan_of_approved_upload")
@@ -769,7 +769,7 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
         // once: it would be used by nobody and block every later one.
         let mut keys = Vec::new();
         if record.is_stable() {
-            keys.push(baseline_key(approved_sha256));
+            keys.push(baseline_key(approved_sha256, rules::ENGINE_REV));
         }
         keys.push(baseline_submission_key(approved_sha256, submission_id));
         for key in keys {
@@ -2286,7 +2286,9 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(
-            store.read(&baseline_key(&published_sha)).is_none(),
+            store
+                .read(&baseline_key(&published_sha, rules::ENGINE_REV))
+                .is_none(),
             "nothing was scanned again"
         );
     }
@@ -2389,6 +2391,11 @@ mod tests {
                 }
             }
             store.insert(&key, serde_json::to_vec(&record).unwrap());
+            // The slot the old engine would have taken (`baselines/<sha>.json`, no revision) is not the one asked for.
+            store.insert(
+                &format!("publish/scans/baselines/{}.json", base.upload_sha256),
+                serde_json::to_vec(&record).unwrap(),
+            );
             let update = run(&store, "num-old", &build("1.0.1"), Some(base.clone())).await;
             let outcome = comparison(&update);
             assert_eq!(outcome["eligible"], true, "{engine:?}: {outcome}");
@@ -2402,6 +2409,18 @@ mod tests {
                 }
                 other => panic!("{other:?}"),
             }
+            // The scan again is written in the slot of this engine's revision, and the next update uses it instead of
+            // scanning the approved upload again.
+            let slot = baseline_key(&base.upload_sha256, rules::ENGINE_REV);
+            assert!(store.read(&slot).is_some(), "{engine:?}");
+            let again = run(&store, "num-old2", &build("1.0.2"), Some(base.clone())).await;
+            assert_eq!(comparison(&again)["eligible"], true);
+            assert!(
+                store
+                    .read(&baseline_submission_key(&base.upload_sha256, "num-old2"))
+                    .is_none(),
+                "{engine:?}: scanned again for nothing"
+            );
             // The record of this engine is used as before (no scan again).
             let store = fresh_store();
             let base = approved(&store, "v100", &build("1.0.0"), "1.0.0").await;
@@ -2450,11 +2469,14 @@ mod tests {
             } => {
                 assert_eq!(approved_sha256.as_deref(), Some(sha.as_str()));
                 assert_eq!(source.as_deref(), Some("rescan_of_approved_upload"));
-                assert_eq!(record_key.as_deref(), Some(baseline_key(&sha).as_str()));
+                assert_eq!(
+                    record_key.as_deref(),
+                    Some(baseline_key(&sha, rules::ENGINE_REV).as_str())
+                );
             }
             other => panic!("{other:?}"),
         }
-        let written = store.read(&baseline_key(&sha)).unwrap();
+        let written = store.read(&baseline_key(&sha, rules::ENGINE_REV)).unwrap();
         let stored: ScanRecord = serde_json::from_slice(&written).unwrap();
         assert!(stored.is_stable() && stored.compare.is_none() && !stored.report.files.is_empty());
         // The next update uses it: nothing is written again.
@@ -2466,7 +2488,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            store.read(&baseline_key(&sha)).unwrap(),
+            store.read(&baseline_key(&sha, rules::ENGINE_REV)).unwrap(),
             written,
             "written once"
         );
@@ -2480,7 +2502,10 @@ mod tests {
         let mut old: ScanRecord = serde_json::from_slice(&written).unwrap();
         old.scanned_at =
             crate::clock::iso_from_unix(now_unix() - SHARED_RECORD_MAX_AGE_SECONDS - 60);
-        store.insert(&baseline_key(&sha), serde_json::to_vec(&old).unwrap());
+        store.insert(
+            &baseline_key(&sha, rules::ENGINE_REV),
+            serde_json::to_vec(&old).unwrap(),
+        );
         let third = run(
             &store,
             "third",
@@ -2514,7 +2539,7 @@ mod tests {
         };
         let record = pipeline.process(&message).await.unwrap();
         assert!(
-            store.read(&baseline_key(&sha)).is_none(),
+            store.read(&baseline_key(&sha, rules::ENGINE_REV)).is_none(),
             "the slot is free"
         );
         assert!(store.read(&baseline_submission_key(&sha, "down")).is_some());
@@ -2524,7 +2549,7 @@ mod tests {
         );
         // ClamAV is back: the next update writes the shared slot.
         let record = run(&store, "up", &version_of("1.0.2", SOURCE, &[]), Some(base)).await;
-        assert!(store.read(&baseline_key(&sha)).is_some());
+        assert!(store.read(&baseline_key(&sha, rules::ENGINE_REV)).is_some());
         assert_eq!(comparison(&record)["eligible"], true);
     }
 
