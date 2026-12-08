@@ -136,6 +136,16 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
             && existing.report.ruleset == rules::ruleset()
             && existing.scanner == self.scanner_version
             && baseline_of(&existing.baseline) == Some(wanted)
+            // The same approved upload, not only the same name and version: an earlier message may have named
+            // another (or none) for that version.
+            && match (&message.baseline, &existing.baseline) {
+                (None, _) => true,
+                (
+                    Some(wanted),
+                    BaselineOutcome::Compared { approved_sha256: Some(have), .. },
+                ) => *have == wanted.upload_sha256,
+                _ => false,
+            }
             && age < SHARED_RECORD_MAX_AGE_SECONDS
     }
 
@@ -698,9 +708,15 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
             .get_tagged(&pointer_key(&base.submission))
             .await?
             && let Ok(pointer) = serde_json::from_slice::<ScanPointer>(&bytes)
-            && pointer.record_key.starts_with("publish/scans/")
         {
-            keys.push(pointer.record_key);
+            // The submission and the upload the message names have to belong together: a pointer of that submission
+            // to other bytes means the pair is wrong, and the scan record of those bytes is not looked for.
+            if pointer.sha256 != base.upload_sha256 {
+                return Ok(None);
+            }
+            if pointer.record_key.starts_with("publish/scans/") {
+                keys.push(pointer.record_key);
+            }
         }
         keys.push(scan_key(&base.upload_sha256));
         for key in keys {
@@ -2653,5 +2669,62 @@ mod tests {
                 .is_some_and(|why| why.contains("too large"))
         );
         assert!(!fitted.is_stable());
+    }
+
+    // ---- Round 2 of the review of PR 11 ----
+
+    #[tokio::test]
+    async fn a_record_made_for_one_approved_upload_is_not_used_for_a_message_that_names_another() {
+        let store = fresh_store();
+        let (base, _) = publish(&store, "1.0.0").await;
+        let update = version_of("1.0.1", SOURCE, &[]);
+        let first = run(&store, "first", &update, Some(base.clone())).await;
+        assert!(first.compare.is_some());
+        // The same bytes again, the same name and version for the baseline, but no approved upload known: the earlier
+        // record, made with one, is not the answer.
+        let none = BaselineRef {
+            submission: String::new(),
+            upload_sha256: String::new(),
+            ..base.clone()
+        };
+        let second = run(&store, "second", &update, Some(none)).await;
+        assert_eq!(second.submission, "second");
+        assert!(second.compare.is_none());
+        assert!(matches!(
+            second.baseline,
+            BaselineOutcome::Unavailable { .. }
+        ));
+        // Or another upload.
+        let other = BaselineRef {
+            upload_sha256: "e".repeat(64),
+            ..base
+        };
+        let third = run(&store, "third", &update, Some(other)).await;
+        assert!(third.compare.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_submission_and_an_upload_that_do_not_belong_together_are_no_baseline() {
+        let store = fresh_store();
+        let (first, _) = publish(&store, "1.0.0").await;
+        let (second, second_sha) = publish(&store, "1.0.1").await;
+        // The submission of 1.0.0 with the upload of 1.0.1: both have records, the pair is wrong.
+        let mixed = BaselineRef {
+            upload_sha256: second_sha,
+            ..first
+        };
+        let record = run(
+            &store,
+            "mixed",
+            &version_of("1.0.2", SOURCE, &[]),
+            Some(mixed),
+        )
+        .await;
+        assert!(record.compare.is_none(), "{:?}", record.baseline);
+        assert!(matches!(
+            record.baseline,
+            BaselineOutcome::Unavailable { .. }
+        ));
+        let _ = second;
     }
 }

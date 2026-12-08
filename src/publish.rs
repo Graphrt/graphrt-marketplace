@@ -1026,6 +1026,12 @@ async fn approved_baseline<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
                 .map(|key| read_json::<S, Submission>(&context.store, key)),
         )
         .await;
+        // A record that cannot be read could be the second approved upload of that version: no guessing from the
+        // ones that could.
+        if batch.iter().any(Result::is_err) {
+            tracing::error!(submission = %submission.id, "a submission record cannot be read for the baseline");
+            return Some(base);
+        }
         approved.extend(
             batch
                 .into_iter()
@@ -2035,5 +2041,57 @@ mod tests {
         });
         let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.1", &sha).await;
         assert_eq!(baseline.unwrap().submission, "");
+    }
+
+    #[tokio::test]
+    async fn a_submission_record_that_cannot_be_read_leaves_no_baseline_to_guess_from() {
+        let (_, sha) = tarball();
+        let context = context();
+        let snapshot = catalog_with(json!({})).await;
+        let (a, _) = complete_with(&context, None, "0.9.0", &sha).await;
+        let (b, _) = complete_with(&context, None, "0.9.1", &sha).await;
+        rewrite(&context, &a, |record| {
+            record.status = Status::Approved;
+            record.version = "1.0.0".to_owned();
+        });
+        let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.1", &sha).await;
+        assert_eq!(
+            baseline.unwrap().upload_sha256,
+            sha,
+            "readable and alone it is the one"
+        );
+        // The other candidate cannot be read (it could be a second approved upload of that version).
+        let (_, body) = call(
+            &context,
+            "POST",
+            "/v1/publish/submissions",
+            Some("token-a"),
+            new_submission("acme", "acme-crm", "1.0.2", &sha, 20),
+        )
+        .await;
+        let id = body["submission"]["id"].as_str().unwrap().to_owned();
+        context.store.insert(&upload_key(&id), tarball().0);
+        context
+            .store
+            .insert(&submission_key(&b), b"not json".to_vec());
+        let authorization = Some("Bearer token-a".to_owned());
+        let response = handle(
+            &context,
+            Some(&snapshot),
+            "POST",
+            &complete_path(&id),
+            authorization.as_deref(),
+            b"{}",
+        )
+        .await;
+        assert_eq!(response.status, 200, "{}", response.body_text());
+        let sent = context
+            .queue
+            .sent()
+            .into_iter()
+            .rev()
+            .find(|message| message.id == id)
+            .unwrap();
+        assert_eq!(sent.baseline.unwrap().upload_sha256, "");
     }
 }
