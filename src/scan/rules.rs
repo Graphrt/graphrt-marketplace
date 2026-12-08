@@ -303,6 +303,25 @@ pub fn compare(
     serde_json::to_value(comparison).map_err(|failure| failure.to_string())
 }
 
+/// Whether the engine will take this report as the report of an approved version (its layout and rules are known and
+/// not too old, it read everything, it is not a rejection and it has its files). A record the scanner wrote before
+/// the engine kept files, or from a scan that did not finish, is not: the upload it is about is scanned again.
+pub fn approved_usable(report: &ScanReport) -> bool {
+    let number = report
+        .ruleset
+        .strip_prefix("plugin-scan/")
+        .and_then(|text| text.parse::<u32>().ok());
+    let current = engine::RULESET
+        .strip_prefix("plugin-scan/")
+        .and_then(|text| text.parse::<u32>().ok());
+    (engine::MIN_APPROVED_SCHEMA..=engine::REPORT_SCHEMA).contains(&report.schema)
+        && matches!((number, current), (Some(number), Some(current))
+            if (engine::MIN_APPROVED_RULESET..=current).contains(&number))
+        && report.complete
+        && report.verdict != Verdict::Reject
+        && !report.files.is_empty()
+}
+
 /// The version of the rule set, written in every record.
 pub fn ruleset() -> &'static str {
     engine::RULESET

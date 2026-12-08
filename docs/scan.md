@@ -15,7 +15,7 @@ in the record says what a later phase would have done, to compare with what the 
 POST /v1/publish/submissions            record (status uploading), presigned PUT to v1/publish/uploads/<id>.tar.gz
 POST .../complete                       size and sha256 checked; status scanning; SQS message {id, sha256, baseline}
 SQS -> scanner (container, VPC without internet, role graphrt-marketplace-scanner)
-        reads  publish/uploads/<id>.tar.gz, scan-feeds/*, blobs/tarballs/<baseline>.tar.gz
+        reads  publish/uploads/<id>.tar.gz (and the approved upload of the last published version), scan-feeds/*, publish/scans/*
         writes publish/scans/<sha256>.json          once per sha256 (If-None-Match: *), or
                publish/scans/submissions/<id>.json   when it cannot be the shared one: a layer could not run, a feed was stale,
                or one exists for another baseline or is older than 12 hours
@@ -43,12 +43,17 @@ YARA only match them.
 | YARA rules of this project | `rules/plugin-malware.yar`, compiled into the binary (yara-x) | `malware.pattern` (class from the rule's `class`) |
 | advisories | OSV npm dump reduced to an index by the feeds function and matched offline, `package-lock.json` only, `dev` packages skipped | `deps.malicious` (`MAL-*`, block), `deps.vuln_fixable` (High/Critical with a fix, review), `deps.vuln_unfixable` (info) |
 | typosquats | direct dependencies one or two edits from a list of popular packages (`src/scan/typosquat.rs`) | `deps.typosquat` (review) |
-| size of the change | against the published tarball of the last version of the same publisher | rule 6 of the decision |
+| size of the change | against the approved upload of the last published version of the same publisher | rule 6 of the decision |
 
-Baseline of "permissions grew": the last published, not yanked version of the same plugin by the same publisher
-(from the signed catalog), read from the tarball we mirror at `blobs/tarballs/<name>-<version>.tar.gz` and scanned
-with the same rules. It never comes from anything the publisher sent. When there is a published version whose
-tarball cannot be read, the scan says so (`baseline.state = unavailable`) and a human reviews it.
+Baseline of "permissions grew" and of the comparison: the last published, not yanked version of the same plugin by the
+same publisher (from the signed catalog), and the **upload a person approved** for it: the API finds the approved
+submission of that name and version in the records of the submitter's account (only the review workflow writes that
+status; the registry pins the same sha256 as `tarball_sha256`) and puts its id and upload sha256 in the queue
+message. The report is the record the scanner wrote when that upload was submitted (see below). Nothing of it comes
+from anything the new submission sent, and the canonical repack that is served is not used: it adds checksums to the
+manifest and drops the tests, so an update would differ from it in every file the review reads. When no approved
+upload is known (a version published before uploads were kept) the scan says so (`baseline.state = unavailable`) and
+a human reviews it, without a comparison.
 
 ## Decision (design 4.3)
 
@@ -160,22 +165,34 @@ passes through as JSON into the baseline. What the pin changes for the service:
 For an update (a plugin that has a published version by the same publisher) the record has, next to `report`:
 
 ```json
-"compare": {"approved_sha256": "<sha256 of blobs/tarballs/<name>-<version>.tar.gz>", "comparison": {"schema": 1, "eligible": ...}}
+"compare": {"approved_sha256": "<tarball_sha256 of the approved version: the sha256 of its upload>", "comparison": {"schema": 1, "eligible": ...}}
 ```
 
-exactly the contract of `docs/scan-record-compare.md` in graphrt-plugins: the engine's `Comparison` unchanged, and
-`approved_sha256` is the canonical repack the release mirrored, not the publisher's upload. `report.files` has the
-sha256 and the findings (by index) of every file; the service layers (ClamAV, YARA, advisories) are added to the
-report and the indices rewritten, because the engine refuses a report whose files and findings disagree.
+exactly the contract of `docs/scan-record-compare.md` in graphrt-plugins (the engine's `Comparison` unchanged;
+`approved_sha256` is the registry's `tarball_sha256` of the last published version, the sha256 of the upload a person
+reviewed, which has the shape of a new submission). `report.files` has the sha256 and the findings (by index) of every
+file; the service layers (ClamAV, YARA, advisories) are added to the report and the indices rewritten, because the
+engine refuses a report whose files and findings disagree.
 
-The approved report is made by **scanning the published tarball itself** with the engine and the layers of today
-(`baseline.source = rescan_of_published`, a result, not an approval), written once at
-`publish/scans/baselines/<sha256 of the repack>.json` and used again for 12 hours by the same scanner; a baseline that
-is too old is scanned again and kept for the submission (`baselines/<sha>-<submission>.json`). A published version has
-no scan record of its own from its submission: the submission's record is about the upload, and the published bytes
-are a repack. Fail closed: when the published tarball is not mirrored, cannot be read or its report cannot be given to
-the engine, the record has **no** `compare` (all or nothing), `baseline.state` says `unavailable` and why, and the
-decision is a review (`scan.baseline_unavailable`). A first submission has no `compare`. Nothing here publishes.
+Where the approved report comes from, in this order (`baseline.source`, `baseline.record_key`):
+
+1. `approved_scan`: the record the scanner wrote when that upload was submitted (its pointer, else the one under the
+   sha256), when the engine accepts it as an approved report: it has its files, its rules are known and not too old, it
+   is complete and not a rejection;
+2. `rescan_of_approved_upload`: when that record is from an older engine or a scan that did not finish, the upload
+   (`publish/uploads/<submission>.tar.gz`) is scanned again, after its sha256 is checked against the approved one,
+   within 150 seconds, and written once at `publish/scans/baselines/<sha256>.json` (a result, not an approval; used
+   again for 12 hours by the same scanner; a scan that is not stable, with a stale feed or ClamAV down, is kept for
+   the submission only and never takes the shared slot);
+3. otherwise no baseline: no `compare` (all of it or none), `baseline.state = unavailable` with the reason, and a
+   review (`scan.baseline_unavailable`). A first submission has no `compare`; neither has a scan that is not stable
+   (what is new and what is inherited cannot be told apart with a stale feed), nor a record too large for the review
+   queue (7 MiB: the comparison goes first, then the file records, and the record says so). Nothing here publishes.
+
+Uploads are kept at `v1/publish/uploads/<submission>.tar.gz`: nothing deletes them (no lifecycle rule expires current
+versions, the publish role has no delete, `NoncurrentVersionExpiration` of 90 days only touches replaced versions).
+Versions published before this scanner have their upload at `publish/submissions/<id>.tar.gz` (not readable by the
+scanner) and no record: their first update is reviewed in full, the next ones have a baseline.
 
 ## Failure behaviour
 

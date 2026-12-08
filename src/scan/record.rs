@@ -38,16 +38,20 @@ pub fn upload_key(submission_id: &str) -> String {
     format!("publish/uploads/{submission_id}.tar.gz")
 }
 
-/// Where a published tarball of a third-party plugin is mirrored (written by graphrt-plugins' release).
-pub fn published_tarball_key(name: &str, version: &str) -> String {
-    format!("blobs/tarballs/{name}-{version}.tar.gz")
-}
-
-/// The last published version of the plugin by the same publisher: the base of "permissions grew" (design D-5).
+/// The last published version of the plugin by the same publisher: the base of "permissions grew" (design D-5) and
+/// of the comparison. What a person approved is the publisher's **upload** (the registry pins its `tarball_sha256`),
+/// which has the shape of a new submission; the canonical repack that is served adds checksums and drops the tests,
+/// so it is not what an update is compared with. `submission` and `upload_sha256` name that upload: the approved
+/// submission of this name and version, found by the API in the records of the publisher's account. Both are empty
+/// when there is none (a version published before uploads were kept): the scan then has no baseline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaselineRef {
     pub name: String,
     pub version: String,
+    #[serde(default)]
+    pub submission: String,
+    #[serde(default)]
+    pub upload_sha256: String,
 }
 
 /// The queue message. The API Lambda writes it; the scanner treats every field as input to validate.
@@ -105,9 +109,9 @@ impl FeedsManifest {
     }
 }
 
-/// Where the report of a published version is kept when it was made by a scan of the published tarball itself: the
-/// published version is a canonical repack of what was uploaded, so it has no record of its own from the submission.
-/// Written once (`If-None-Match`); it is the result of a scan, not an approval.
+/// Where the report of an approved upload is kept when it was made by a new scan of that upload (the record of its
+/// own submission is from an older engine, or from feeds that were stale). Written once (`If-None-Match`); it is the
+/// result of a scan, not an approval.
 pub fn baseline_key(approved_sha256: &str) -> String {
     format!("publish/scans/baselines/{approved_sha256}.json")
 }
@@ -127,14 +131,14 @@ pub enum BaselineOutcome {
     Compared {
         name: String,
         version: String,
-        /// sha256 of the published tarball (the canonical repack at `blobs/tarballs/`), not of an upload.
+        /// sha256 of the approved upload (the `tarball_sha256` of the registry), not of the repack that is served.
         #[serde(default)]
         approved_sha256: Option<String>,
-        /// How the report of the published version was made: `rescan_of_published`, a scan of that tarball by the
-        /// engine of today, not a new approval.
+        /// Where the report of the approved version comes from: `approved_scan` (the record the scanner wrote when it
+        /// was submitted) or `rescan_of_approved_upload` (a new scan of that upload, a result and not an approval).
         #[serde(default)]
         source: Option<String>,
-        /// The record of that scan (`publish/scans/baselines/...`).
+        /// The record of that report.
         #[serde(default)]
         record_key: Option<String>,
     },
