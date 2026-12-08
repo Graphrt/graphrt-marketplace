@@ -1730,7 +1730,7 @@ dependencies = [
 [[package]]
 name = "graphrt-plugin-scan"
 version = "0.12.1"
-source = "git+https://github.com/Graphrt/graphrt?rev=d24bb052970a2a5b100c84a0794467301be40294#d24bb052970a2a5b100c84a0794467301be40294"
+source = "git+https://github.com/Graphrt/graphrt?rev=8174833dfa6ddd11b7870930ff1ce1fc717eb285#8174833dfa6ddd11b7870930ff1ce1fc717eb285"
 dependencies = [
  "flate2",
  "oxc_allocator",

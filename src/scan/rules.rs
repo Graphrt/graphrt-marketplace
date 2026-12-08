@@ -69,6 +69,12 @@ pub struct Added {
 /// The result of the rules over one archive, in this service's own shape.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScanReport {
+    /// The layout of the crate's report this one was made from (`REPORT_SCHEMA`).
+    #[serde(default = "default_schema")]
+    pub schema: u32,
+    /// The rule profile (`publish`, `first-party`, `built-tree`).
+    #[serde(default = "default_profile")]
+    pub profile: String,
     pub ruleset: String,
     pub sha256: String,
     #[serde(default)]
@@ -87,9 +93,56 @@ pub struct ScanReport {
     pub permissions_added: Vec<Added>,
     #[serde(default)]
     pub stats: Value,
+    /// One entry per file of the archive: `path`, `sha256`, `bytes`, `class`, the indices into `findings` of the
+    /// findings about it and, for the manifest and the JSON files the rules read field by field, the digest of each
+    /// field. The engine's `FileReport`s as JSON, which this service does not interpret except for the indices.
+    #[serde(default)]
+    pub files: Vec<Value>,
+}
+
+fn default_schema() -> u32 {
+    engine::REPORT_SCHEMA
+}
+
+fn default_profile() -> String {
+    "publish".to_owned()
 }
 
 impl ScanReport {
+    /// Points the files at their findings again. The service adds findings (ClamAV, YARA, advisories) after the
+    /// engine and sorts them all, so the indices the engine wrote no longer point at the right ones; the engine's
+    /// comparison refuses a report whose files and findings disagree.
+    pub fn reindex_files(&mut self) {
+        let mut by_file: std::collections::BTreeMap<&str, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (index, finding) in self.findings.iter().enumerate() {
+            if let Some(path) = finding.file.as_deref() {
+                by_file.entry(path).or_default().push(index);
+            }
+        }
+        for file in &mut self.files {
+            let indices = file
+                .get("path")
+                .and_then(Value::as_str)
+                .and_then(|path| by_file.get(path))
+                .cloned()
+                .unwrap_or_default();
+            if let Some(object) = file.as_object_mut() {
+                object.insert("findings".to_owned(), serde_json::json!(indices));
+            }
+        }
+    }
+
+    /// The sha256 of one file, from the file records.
+    pub fn file_sha256(&self, path: &str) -> Option<String> {
+        self.files
+            .iter()
+            .find(|file| file.get("path").and_then(Value::as_str) == Some(path))
+            .and_then(|file| file.get("sha256"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
     pub fn of_class(&self, class: Class) -> impl Iterator<Item = &Finding> {
         self.findings
             .iter()
@@ -106,6 +159,9 @@ impl ScanReport {
     /// A report for bytes nobody could scan.
     pub fn empty(sha256: &str) -> Self {
         Self {
+            schema: engine::REPORT_SCHEMA,
+            profile: default_profile(),
+            files: Vec::new(),
             ruleset: engine::RULESET.to_owned(),
             sha256: sha256.to_owned(),
             plugin: None,
@@ -160,6 +216,13 @@ fn convert_class(class: engine::Class) -> Class {
 
 fn convert(report: engine::Report) -> ScanReport {
     ScanReport {
+        schema: report.schema,
+        profile: report.profile.as_str().to_owned(),
+        files: report
+            .files
+            .iter()
+            .filter_map(|file| serde_json::to_value(file).ok())
+            .collect(),
         ruleset: report.ruleset,
         sha256: report.sha256,
         plugin: report.plugin,
@@ -217,6 +280,27 @@ pub fn capabilities_of(archive: &[u8]) -> Result<Value, String> {
         return Err("the published tarball cannot be read".to_owned());
     }
     Ok(report.capabilities)
+}
+
+/// What the new version changed against the last published one (`Comparison` schema 1 of the engine, as JSON,
+/// unchanged), from the report of the published tarball and the report of the new one. `approved_sha256` is the
+/// sha256 of the published tarball the approved report is about. `Err` when a report cannot be given to the engine
+/// (then there is no comparison: it is all or nothing).
+pub fn compare(
+    approved: &ScanReport,
+    approved_sha256: &str,
+    new: &ScanReport,
+) -> Result<Value, String> {
+    let engine_report = |report: &ScanReport| -> Result<engine::Report, String> {
+        serde_json::from_value(serde_json::to_value(report).map_err(|failure| failure.to_string())?)
+            .map_err(|failure| format!("a report is not one the engine reads: {failure}"))
+    };
+    let comparison = engine::compare(
+        &engine_report(approved)?,
+        approved_sha256,
+        &engine_report(new)?,
+    );
+    serde_json::to_value(comparison).map_err(|failure| failure.to_string())
 }
 
 /// The version of the rule set, written in every record.

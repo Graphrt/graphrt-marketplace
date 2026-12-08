@@ -626,6 +626,7 @@ mod tests {
             failure: None,
             baseline: BaselineOutcome::None,
             diff: None,
+            compare: None,
             report,
         }
     }

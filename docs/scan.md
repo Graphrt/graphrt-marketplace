@@ -155,6 +155,28 @@ passes through as JSON into the baseline. What the pin changes for the service:
 - `yara-x` is `=1.14.0` with its feature `inventory`: the crate pins `bumpalo =3.19.0` (through oxc) and every
   `yara-x` after 1.14 needs a `wasmtime` that wants `bumpalo 3.20`. Move it up when the crate's `oxc` does.
 
+## Comparison with the last published version (`compare`)
+
+For an update (a plugin that has a published version by the same publisher) the record has, next to `report`:
+
+```json
+"compare": {"approved_sha256": "<sha256 of blobs/tarballs/<name>-<version>.tar.gz>", "comparison": {"schema": 1, "eligible": ...}}
+```
+
+exactly the contract of `docs/scan-record-compare.md` in graphrt-plugins: the engine's `Comparison` unchanged, and
+`approved_sha256` is the canonical repack the release mirrored, not the publisher's upload. `report.files` has the
+sha256 and the findings (by index) of every file; the service layers (ClamAV, YARA, advisories) are added to the
+report and the indices rewritten, because the engine refuses a report whose files and findings disagree.
+
+The approved report is made by **scanning the published tarball itself** with the engine and the layers of today
+(`baseline.source = rescan_of_published`, a result, not an approval), written once at
+`publish/scans/baselines/<sha256 of the repack>.json` and used again for 12 hours by the same scanner; a baseline that
+is too old is scanned again and kept for the submission (`baselines/<sha>-<submission>.json`). A published version has
+no scan record of its own from its submission: the submission's record is about the upload, and the published bytes
+are a repack. Fail closed: when the published tarball is not mirrored, cannot be read or its report cannot be given to
+the engine, the record has **no** `compare` (all or nothing), `baseline.state` says `unavailable` and why, and the
+decision is a review (`scan.baseline_unavailable`). A first submission has no `compare`. Nothing here publishes.
+
 ## Failure behaviour
 
 - A message that cannot be scanned (S3 error) is retried (visibility 15 minutes); on the third receive the scanner stores a failed record

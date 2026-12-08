@@ -105,6 +105,19 @@ impl FeedsManifest {
     }
 }
 
+/// Where the report of a published version is kept when it was made by a scan of the published tarball itself: the
+/// published version is a canonical repack of what was uploaded, so it has no record of its own from the submission.
+/// Written once (`If-None-Match`); it is the result of a scan, not an approval.
+pub fn baseline_key(approved_sha256: &str) -> String {
+    format!("publish/scans/baselines/{approved_sha256}.json")
+}
+
+/// The same for a baseline scan that cannot be the shared one (the shared one is older than the feeds allow, or was
+/// made for other feeds).
+pub fn baseline_submission_key(approved_sha256: &str, submission_id: &str) -> String {
+    format!("publish/scans/baselines/{approved_sha256}-{submission_id}.json")
+}
+
 /// How the comparison with the last published version went.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -114,6 +127,16 @@ pub enum BaselineOutcome {
     Compared {
         name: String,
         version: String,
+        /// sha256 of the published tarball (the canonical repack at `blobs/tarballs/`), not of an upload.
+        #[serde(default)]
+        approved_sha256: Option<String>,
+        /// How the report of the published version was made: `rescan_of_published`, a scan of that tarball by the
+        /// engine of today, not a new approval.
+        #[serde(default)]
+        source: Option<String>,
+        /// The record of that scan (`publish/scans/baselines/...`).
+        #[serde(default)]
+        record_key: Option<String>,
     },
     /// There is a published version but its tarball could not be read or scanned.
     Unavailable {
@@ -140,6 +163,17 @@ pub struct Layers {
     pub osv: bool,
 }
 
+/// How the new version compares with the last published one: exactly what the review queue of graphrt-plugins reads
+/// (`docs/scan-record-compare.md` there). Absent on a first submission and when the published version could not be
+/// compared; never half written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Compare {
+    /// sha256 of the published tarball the approved report is about.
+    pub approved_sha256: String,
+    /// The engine's `Comparison` (schema 1), unchanged.
+    pub comparison: serde_json::Value,
+}
+
 /// The full result for one tarball.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanRecord {
@@ -157,6 +191,9 @@ pub struct ScanRecord {
     pub baseline: BaselineOutcome,
     #[serde(default)]
     pub diff: Option<DiffStats>,
+    /// What changed against the last published version, for the review queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare: Option<Compare>,
     /// The crate's report with the findings of the service layers (ClamAV, YARA, OSV, typosquat, diff) added.
     pub report: ScanReport,
 }
@@ -182,6 +219,7 @@ impl ScanRecord {
             failure: Some(why.to_owned()),
             baseline: BaselineOutcome::None,
             diff: None,
+            compare: None,
             report: ScanReport::empty(sha256),
         }
     }
