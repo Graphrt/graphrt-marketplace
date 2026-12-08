@@ -312,12 +312,23 @@ pub fn release_from_signed(
             .map(|object| object.keys().cloned().collect::<Vec<_>>())
             .unwrap_or_default()
     };
+    // `null` is the same as no field (a statement written before the field existed): a person approved it.
     let approval = match entry.get("approval") {
         None | Some(serde_json::Value::Null) => Approval::Human,
         Some(serde_json::Value::String(value)) if value == "human" => Approval::Human,
         Some(serde_json::Value::String(value)) if value == "auto" => Approval::Auto,
         Some(other) => Approval::Unrecognized(other.to_string()),
     };
+    // `base_version` belongs to an automatic version. On one that reads as a person's approval it is an unexpected
+    // shape (the release forgot `approval`, or wrote `null`): it stays a person's approval, as every statement
+    // before the field is, and it is logged so that it is seen.
+    if approval.is_human() && entry.get("base_version").is_some() {
+        tracing::warn!(
+            name = %statement.name,
+            version = %statement.version,
+            "a statement has base_version but no approval of `auto`: read as approved by a person"
+        );
+    }
     Ok(Release {
         kind,
         name: statement.name.clone(),

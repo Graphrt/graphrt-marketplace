@@ -877,6 +877,13 @@ mod tests {
             ),
             ("1.2.0", entry(serde_json::json!({"approval": "robot"}))),
             ("1.3.0", entry(serde_json::json!({"approval": ["auto"]}))),
+            // `null` is no field; a person's approval that has a base_version is odd but stays a person's.
+            ("1.0.6", entry(serde_json::json!({"approval": null}))),
+            (
+                "1.0.7",
+                entry(serde_json::json!({"approval": "human", "base_version": "1.0.5"})),
+            ),
+            ("1.0.8", entry(serde_json::json!({"base_version": "1.0.5"}))),
         ];
         let list: Vec<Version<'_>> = entries
             .iter()
@@ -898,6 +905,10 @@ mod tests {
         };
         assert_eq!(release("1.0.0").approval, Approval::Human, "no field");
         assert_eq!(release("1.0.5").approval, Approval::Human);
+        for version in ["1.0.6", "1.0.7", "1.0.8"] {
+            assert_eq!(release(version).approval, Approval::Human, "{version}");
+        }
+        assert_eq!(release("1.0.7").base_version.as_deref(), Some("1.0.5"));
         assert_eq!(release("1.1.0").approval, Approval::Auto);
         assert_eq!(release("1.1.0").base_version.as_deref(), Some("1.0.5"));
         assert!(matches!(
@@ -910,10 +921,10 @@ mod tests {
         ));
         // The newest published version is 1.3.0, the newest a person approved is 1.0.5: that is what is compared.
         let base = baseline_for(Some(&snapshot), "acme-crm", "acme").unwrap();
-        assert_eq!(base.version, "1.0.5");
-        // What counts for the publisher is the two versions a person approved.
+        assert_eq!(base.version, "1.0.8");
+        // What counts for the publisher is the versions a person approved (the newest of those is the baseline).
         let facts = publisher_facts(Some(&snapshot), None, &submission(Status::Scanning));
-        assert_eq!(facts.published_versions, 2);
+        assert_eq!(facts.published_versions, 5);
 
         // A plugin that has only automatic versions has no baseline at all (they have a human base, so this is a
         // catalog that lost it): the next update is read in full, never compared with an automatic one.

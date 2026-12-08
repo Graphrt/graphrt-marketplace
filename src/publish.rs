@@ -114,6 +114,10 @@ pub enum Status {
     /// Published automatically (the upload only raised the version number of one a person approved), written by the
     /// release of graphrt-plugins. Not open, never a baseline and never "approved by a person".
     AutoPublished,
+    /// A status this version does not know (written by a newer one). The record is read, never decided on: it is not
+    /// open, not approved and not a baseline, so one record of the future does not stop the account's other plugins.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Status {
@@ -2056,6 +2060,61 @@ mod tests {
                 serde_json::from_slice(&context.store.read(&submission_key(id)).unwrap()).unwrap();
             !record.status.is_open()
         }));
+    }
+
+    #[tokio::test]
+    async fn one_record_of_a_status_from_the_future_stops_neither_new_submissions_nor_the_baseline()
+    {
+        let (_, sha) = tarball();
+        let context = context();
+        let snapshot = catalog_with(json!({})).await;
+        let (approved, _) = complete_with(&context, None, "0.9.0", &sha).await;
+        rewrite(&context, &approved, |record| {
+            record.status = Status::Approved;
+            record.version = "1.0.0".to_owned();
+        });
+        // Another submission of the account has a status this version does not know.
+        let (_, body) = call(
+            &context,
+            "POST",
+            "/v1/publish/submissions",
+            Some("token-a"),
+            new_submission("acme", "acme-other", "1.0.0", &sha, 20),
+        )
+        .await;
+        let future = body["submission"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{body}"))
+            .to_owned();
+        let key = submission_key(&future);
+        let mut record: Value = serde_json::from_slice(&context.store.read(&key).unwrap()).unwrap();
+        record["status"] = json!("future_status");
+        context
+            .store
+            .insert(&key, serde_json::to_vec(&record).unwrap());
+        let read: Submission = serde_json::from_slice(&context.store.read(&key).unwrap()).unwrap();
+        assert_eq!(read.status, Status::Unknown);
+        assert!(!read.status.is_open());
+        // A new submission of the account is accepted (it was a 500)...
+        let (status, body) = call(
+            &context,
+            "POST",
+            "/v1/publish/submissions",
+            Some("token-a"),
+            new_submission("acme", "acme-third", "1.0.0", &sha, 20),
+        )
+        .await;
+        assert_eq!(status, 201, "{body}");
+        // ...and the baseline of the other plugin is still the approved upload (it was none).
+        let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.1", &sha).await;
+        let baseline = baseline.unwrap();
+        assert_eq!(
+            (
+                baseline.submission.as_str(),
+                baseline.upload_sha256.as_str()
+            ),
+            (approved.as_str(), sha.as_str())
+        );
     }
 
     #[tokio::test]

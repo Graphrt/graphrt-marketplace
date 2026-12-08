@@ -178,7 +178,7 @@ engine refuses a report whose files and findings disagree.
 
 **Who approved a version** is read from the signed statement: `entry.approval` is absent or `"human"` for a version a
 person reviewed (every statement written so far), `"auto"` for a version the automatic path published (with
-`entry.base_version`, the human version it derives from). Anything else is not a person's approval. The submission
+`entry.base_version`, the human version it derives from). `null` is the same as no field, and `base_version` on a statement that reads as a person's approval stays a person's approval but is logged as an unexpected shape. Anything else is not a person's approval. The submission
 record of an automatic version has the status `auto_published` (written by the release of graphrt-plugins): it is not
 open, it is never the baseline, and the account's records stay readable with it. For the decision rules (a publisher's
 first submission, dormancy) only the versions a person approved count. Ten automatic updates in a row are therefore
@@ -187,7 +187,7 @@ each compared with the same human-approved upload.
 **The engine behind a record.** `scanner` is the marketplace's version (it moves with every engine pin and with the YARA
 rules) and the record has `engine`: `{name, version, rev, ruleset, report_schema, comparison_schema}`, the crate, its
 git revision, the ruleset of the report and the schemas written (a record of before 0.7.0 has no `engine`, which a
-reader that needs a minimum treats as too old). The crate's `version` and the `ruleset` did not move with the fix of
+reader that needs a minimum treats as too old). A baseline record with no `engine`, or with another `engine.rev` than this build pins, is not used: the approved upload is scanned again (the hash of a field with a number changed with PR 309, so an old record would report a change that is not one). A submission record with a status this version does not know is read as `unknown`: it is not open and not a baseline, and the account's other submissions and baselines are unaffected. The crate's `version` and the `ruleset` did not move with the fix of
 Graphrt/graphrt PR 309 (numbers compared as written; both are `0.12.1` and `plugin-scan/1` before and after): the
 first marketplace version with it is **0.7.0** (engine `rev` `65988d84f58a`), so a minimum is applied to `scanner`
 (semver of the marketplace) and to `engine.rev`, not to the crate's version or the ruleset alone.
