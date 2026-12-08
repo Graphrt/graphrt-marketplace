@@ -30,6 +30,24 @@ pub enum LoadError {
     BadHead(String),
 }
 
+/// Who approved a published version, as its signed statement says (`entry.approval`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Approval {
+    /// A person reviewed it. Every statement written before the automatic path has no `approval` field and is this.
+    Human,
+    /// Published automatically from a version a person approved (`entry.base_version`): the upload only raised the
+    /// version number. It is never what an update is compared with.
+    Auto,
+    /// A value this code does not know. Not a person's approval: fail closed, as `Auto` is.
+    Unrecognized(String),
+}
+
+impl Approval {
+    pub fn is_human(&self) -> bool {
+        matches!(self, Approval::Human)
+    }
+}
+
 /// One plugin or skill version, with the fields search and filters use.
 #[derive(Debug, Clone)]
 pub struct Release {
@@ -55,6 +73,10 @@ pub struct Release {
     pub platforms: Vec<String>,
     pub min_app_version: Option<semver::Version>,
     pub yanked: Option<String>,
+    /// Who approved it (`entry.approval`; no field means a person did).
+    pub approval: Approval,
+    /// For an automatic version, the version a person approved that it was derived from (`entry.base_version`).
+    pub base_version: Option<String>,
 }
 
 /// Everything about one name: its head entry's pointers and every pinned version, newest first.
@@ -290,6 +312,12 @@ pub fn release_from_signed(
             .map(|object| object.keys().cloned().collect::<Vec<_>>())
             .unwrap_or_default()
     };
+    let approval = match entry.get("approval") {
+        None | Some(serde_json::Value::Null) => Approval::Human,
+        Some(serde_json::Value::String(value)) if value == "human" => Approval::Human,
+        Some(serde_json::Value::String(value)) if value == "auto" => Approval::Auto,
+        Some(other) => Approval::Unrecognized(other.to_string()),
+    };
     Ok(Release {
         kind,
         name: statement.name.clone(),
@@ -312,6 +340,8 @@ pub fn release_from_signed(
         min_app_version: text("min_app_version")
             .and_then(|value| semver::Version::parse(&value).ok()),
         yanked,
+        approval,
+        base_version: text("base_version"),
         signed,
     })
 }

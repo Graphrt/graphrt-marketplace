@@ -295,6 +295,7 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
             submission: message.id.clone(),
             scanned_at: now_iso(),
             scanner: self.scanner_version.clone(),
+            engine: Some(rules::engine_info()),
             feeds,
             layers: scan.layers,
             failure: if notes.is_empty() {
@@ -632,6 +633,7 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
                             submission: submission_id.to_owned(),
                             scanned_at: now_iso(),
                             scanner: self.scanner_version.clone(),
+                            engine: Some(rules::engine_info()),
                             feeds: feed_states(manifest, now_unix()),
                             layers: scan.layers,
                             failure: if scan.notes.is_empty() {
@@ -2272,6 +2274,73 @@ mod tests {
             store.read(&baseline_key(&published_sha)).is_none(),
             "nothing was scanned again"
         );
+    }
+
+    #[tokio::test]
+    async fn the_record_names_the_engine_and_the_ruleset_that_made_it() {
+        let store = fresh_store();
+        let record = run(
+            &store,
+            "engine",
+            &plugin_archive("acme-crm", &[("plugin.mjs", SOURCE)]),
+            None,
+        )
+        .await;
+        let engine = record.engine.as_ref().expect("the engine of the record");
+        assert_eq!(engine.name, "graphrt-plugin-scan");
+        assert_eq!(engine.rev, crate::scan::rules::ENGINE_REV);
+        assert_eq!(engine.version, crate::scan::rules::ENGINE_VERSION);
+        assert_eq!(engine.ruleset, record.report.ruleset);
+        assert_eq!(engine.ruleset, crate::scan::rules::ruleset());
+        assert!(record.scanner.starts_with("test") || !record.scanner.is_empty());
+        // A failed scan names it too: a reader that applies a minimum must be able to read it on every record.
+        let failed = run(&store, "engine-junk", b"not an archive", None).await;
+        assert!(failed.engine.is_some());
+        // The JSON has it, and a record of before it (no `engine`) still reads, as "no engine named".
+        let mut json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["engine"]["rev"], crate::scan::rules::ENGINE_REV);
+        json.as_object_mut().unwrap().remove("engine");
+        let old: ScanRecord = serde_json::from_value(json).unwrap();
+        assert!(old.engine.is_none());
+    }
+
+    /// PR 309 of Graphrt/graphrt: the numbers of `package.json` are compared as written. A parser turns `3e30` and
+    /// `3.0000000000000003e30` into one f64 and Node does not, so an update that changes one is a change of code.
+    #[tokio::test]
+    async fn a_number_that_a_parser_would_round_is_a_change_not_a_version_bump() {
+        let store = fresh_store();
+        let package = |version: &str, limit: &str| {
+            format!("{{\"name\":\"acme-crm\",\"version\":\"{version}\",\"limit\":{limit}}}\n")
+        };
+        let build = |version: &str, limit: &str| {
+            let mut manifest = crate::scan::rules::testing::manifest("acme-crm");
+            manifest["version"] = serde_json::json!(version);
+            let text = package(version, limit);
+            plugin_with_manifest("acme-crm", manifest, &[("package.json", text.as_str())])
+        };
+        let base = approved(&store, "v100", &build("1.0.0", "3e30"), "1.0.0").await;
+        // Only the version: eligible.
+        let same = run(
+            &store,
+            "num-same",
+            &build("1.0.1", "3e30"),
+            Some(base.clone()),
+        )
+        .await;
+        let outcome = comparison(&same);
+        assert_eq!(outcome["eligible"], true, "{outcome}");
+        assert!(list(&outcome, "version_only").contains(&"package.json".to_owned()));
+        // The same value for a parser, another number for Node: a change.
+        let rounded = run(
+            &store,
+            "num-rounded",
+            &build("1.0.2", "3.0000000000000003e30"),
+            Some(base),
+        )
+        .await;
+        let outcome = comparison(&rounded);
+        assert_eq!(outcome["eligible"], false, "{outcome}");
+        assert!(list(&outcome, "changed").contains(&"package.json".to_owned()));
     }
 
     /// The record of the approved upload as an older engine wrote it: no files, so the comparison cannot use it.

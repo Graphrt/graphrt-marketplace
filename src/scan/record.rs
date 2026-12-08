@@ -178,6 +178,19 @@ pub struct Compare {
     pub comparison: serde_json::Value,
 }
 
+/// The engine that produced a record (written by every scan since 0.7.0; older records have none). `ruleset` is the
+/// report's `ruleset` repeated so a reader of the record has the two in one place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineInfo {
+    pub name: String,
+    pub version: String,
+    /// The git revision of the crate: what tells two builds of the same `version` apart.
+    pub rev: String,
+    pub ruleset: String,
+    pub report_schema: u32,
+    pub comparison_schema: u32,
+}
+
 /// The full result for one tarball.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanRecord {
@@ -187,6 +200,10 @@ pub struct ScanRecord {
     pub submission: String,
     pub scanned_at: String,
     pub scanner: String,
+    /// The engine (crate, version, revision, ruleset) behind `report` and `compare`. Absent in a record written
+    /// before 0.7.0, which a reader that needs a minimum engine treats as too old.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<EngineInfo>,
     pub feeds: Vec<FeedState>,
     pub layers: Layers,
     /// Why the scan stopped early or could not run, when it did not finish: the record is then a review.
@@ -218,6 +235,7 @@ impl ScanRecord {
             submission: submission.to_owned(),
             scanned_at: crate::clock::now_iso(),
             scanner: scanner.to_owned(),
+            engine: Some(crate::scan::rules::engine_info()),
             feeds,
             layers,
             failure: Some(why.to_owned()),

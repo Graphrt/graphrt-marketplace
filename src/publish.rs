@@ -111,6 +111,9 @@ pub enum Status {
     InReview,
     Approved,
     Rejected,
+    /// Published automatically (the upload only raised the version number of one a person approved), written by the
+    /// release of graphrt-plugins. Not open, never a baseline and never "approved by a person".
+    AutoPublished,
 }
 
 impl Status {
@@ -1560,6 +1563,7 @@ mod tests {
             submission: id.clone(),
             scanned_at: now_iso(),
             scanner: "test".to_owned(),
+            engine: Some(crate::scan::rules::engine_info()),
             feeds: Vec::new(),
             layers: Layers {
                 clamav: true,
@@ -1986,6 +1990,72 @@ mod tests {
             ("acme-crm", "1.0.0")
         );
         assert_eq!((baseline.submission, baseline.upload_sha256), (first, sha));
+    }
+
+    #[tokio::test]
+    async fn an_automatic_version_is_not_the_baseline_and_its_record_does_not_hide_the_human_one() {
+        use crate::catalog::{fixtures::*, load};
+        assert!(!Status::AutoPublished.is_open());
+        assert_eq!(
+            serde_json::to_value(Status::AutoPublished).unwrap(),
+            "auto_published"
+        );
+        let entry = |extra: Value| {
+            let mut entry = json!({"source": "community", "publisher_slug": "acme"});
+            if let (Some(target), Some(source)) = (entry.as_object_mut(), extra.as_object()) {
+                for (key, value) in source {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            plugin_entry("acme-crm", "x", entry)
+        };
+        // 1.0.0 approved by a person, 1.0.1 published by the automatic path from it.
+        let versions = [
+            Version {
+                kind: Kind::Plugin,
+                name: "acme-crm",
+                version: "1.0.0",
+                entry: entry(json!({})),
+            },
+            Version {
+                kind: Kind::Plugin,
+                name: "acme-crm",
+                version: "1.0.1",
+                entry: entry(json!({"approval": "auto", "base_version": "1.0.0"})),
+            },
+        ];
+        let snapshot = load(&store_with(&versions, 1), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let context = context();
+        let (_, sha) = tarball();
+        let (human, _) = complete_with(&context, None, "0.8.0", &sha).await;
+        let (auto, _) = complete_with(&context, None, "0.8.1", &sha).await;
+        rewrite(&context, &human, |record| {
+            record.status = Status::Approved;
+            record.version = "1.0.0".to_owned();
+        });
+        rewrite(&context, &auto, |record| {
+            record.status = Status::AutoPublished;
+            record.version = "1.0.1".to_owned();
+        });
+        // The record of the automatic version can be read (an unknown status would have made the baseline of the
+        // whole account unreadable) and is not what the next update is compared with.
+        let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.2", &sha).await;
+        let baseline = baseline.unwrap();
+        assert_eq!(
+            (baseline.version.as_str(), baseline.submission.as_str()),
+            ("1.0.0", human.as_str())
+        );
+        assert_eq!(baseline.upload_sha256, sha);
+        // And an automatic record does not count as an open submission of the account.
+        let open = [&auto];
+        assert!(open.iter().all(|id| {
+            let record: Submission =
+                serde_json::from_slice(&context.store.read(&submission_key(id)).unwrap()).unwrap();
+            !record.status.is_open()
+        }));
     }
 
     #[tokio::test]
