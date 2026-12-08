@@ -111,6 +111,13 @@ pub enum Status {
     InReview,
     Approved,
     Rejected,
+    /// Published automatically (the upload only raised the version number of one a person approved), written by the
+    /// release of graphrt-plugins. Not open, never a baseline and never "approved by a person".
+    AutoPublished,
+    /// A status this version does not know (written by a newer one). The record is read, never decided on: it is not
+    /// open, not approved and not a baseline, so one record of the future does not stop the account's other plugins.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Status {
@@ -304,6 +311,42 @@ async fn read_json<S: PublishStore, T: serde::de::DeserializeOwned>(
             .map(|value| Some((value, etag)))
             .map_err(|parse| error(500, format!("{key} is not readable: {parse}"))),
         Err(read) => Err(error(503, read.to_string())),
+    }
+}
+
+/// A submission record as it is read when the whole account is looked at (the limits, the baseline).
+enum Loaded {
+    Absent,
+    Record(Box<Submission>),
+    /// Bytes that are not a submission (not JSON, a field of the wrong type). Only what can be told without trusting
+    /// them: the `name` and `version` when they are strings of a JSON object.
+    Corrupt(Option<(String, String)>),
+}
+
+/// Reads one record of the account. A record that cannot be parsed is `Corrupt`, with a warning: it must not stop the
+/// account's other plugins nor its new submissions. A store that cannot be read is still an error (503).
+async fn load_submission<S: PublishStore>(store: &S, key: &str) -> Result<Loaded, Response> {
+    match store.get_tagged(key).await {
+        Ok(None) => Ok(Loaded::Absent),
+        Err(read) => Err(error(503, read.to_string())),
+        Ok(Some((bytes, _))) => match serde_json::from_slice::<Submission>(&bytes) {
+            Ok(record) => Ok(Loaded::Record(Box::new(record))),
+            Err(parse) => {
+                tracing::warn!(key, %parse, "a submission record of the account cannot be read and is skipped");
+                let named = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|value| {
+                        let text = |field: &str| {
+                            value
+                                .get(field)
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                        };
+                        Some((text("name")?, text("version")?))
+                    });
+                Ok(Loaded::Corrupt(named))
+            }
+        },
     }
 }
 
@@ -539,23 +582,20 @@ async fn create_submission<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
     let mut names: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     let now_seconds = now_unix();
     // The account's submissions are read together (16 at a time), not one after the other.
-    let mut reads: Vec<Result<Option<(Submission, String)>, Response>> = Vec::new();
+    let mut reads: Vec<Result<Loaded, Response>> = Vec::new();
     let keys: Vec<String> = index
         .submissions
         .iter()
         .map(|id| submission_key(id))
         .collect();
     for chunk in keys.chunks(16) {
-        let batch = futures::future::join_all(
-            chunk
-                .iter()
-                .map(|key| read_json::<S, Submission>(&context.store, key)),
-        )
-        .await;
+        let batch =
+            futures::future::join_all(chunk.iter().map(|key| load_submission(&context.store, key)))
+                .await;
         reads.extend(batch);
     }
     for read in reads {
-        if let Some((existing, _)) = read? {
+        if let Loaded::Record(existing) = read? {
             let created = unix_from_iso(&existing.created_at).unwrap_or(0);
             // An upload that was never completed stops counting after an hour (the presigned URL lasts 15 minutes).
             let abandoned = existing.status == Status::Uploading
@@ -1020,30 +1060,38 @@ async fn approved_baseline<S: PublishStore, I, Q: ScanQueue, A: AuditSink>(
         .collect();
     let mut approved: Vec<Submission> = Vec::new();
     for chunk in keys.chunks(16) {
-        let batch = futures::future::join_all(
-            chunk
-                .iter()
-                .map(|key| read_json::<S, Submission>(&context.store, key)),
-        )
-        .await;
-        // A record that cannot be read could be the second approved upload of that version: no guessing from the
-        // ones that could.
-        if batch.iter().any(Result::is_err) {
-            tracing::error!(submission = %submission.id, "a submission record cannot be read for the baseline");
-            return Some(base);
-        }
-        approved.extend(
-            batch
-                .into_iter()
-                .filter_map(|read| read.ok().flatten())
-                .map(|(record, _)| record)
-                .filter(|record| {
-                    record.status == Status::Approved
+        let batch =
+            futures::future::join_all(chunk.iter().map(|key| load_submission(&context.store, key)))
+                .await;
+        for loaded in batch {
+            match loaded {
+                Ok(Loaded::Absent) => {}
+                Ok(Loaded::Record(record)) => {
+                    if record.status == Status::Approved
                         && record.name == base.name
                         && record.version == base.version
                         && record.publisher == submission.publisher
-                }),
-        );
+                    {
+                        approved.push(*record);
+                    }
+                }
+                // Skipped (and logged by the reader): the other plugins of the account keep their baseline. But a
+                // record that names this very version could be a second approved upload of it: nothing is guessed.
+                Ok(Loaded::Corrupt(Some((name, version))))
+                    if name == base.name && version == base.version =>
+                {
+                    tracing::error!(submission = %submission.id, "an unreadable record names the version of the baseline");
+                    base.upload_sha256 = String::new();
+                    return Some(base);
+                }
+                Ok(Loaded::Corrupt(_)) => {}
+                // The store itself failed: no guessing either.
+                Err(_) => {
+                    tracing::error!(submission = %submission.id, "the account's submissions cannot be read for the baseline");
+                    return Some(base);
+                }
+            }
+        }
     }
     // One approved submission of this version, or several of the same bytes. Anything else is not guessed at.
     let mut shas: Vec<&str> = approved
@@ -1560,6 +1608,7 @@ mod tests {
             submission: id.clone(),
             scanned_at: now_iso(),
             scanner: "test".to_owned(),
+            engine: Some(crate::scan::rules::engine_info()),
             feeds: Vec::new(),
             layers: Layers {
                 clamav: true,
@@ -1989,6 +2038,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_automatic_version_is_not_the_baseline_and_its_record_does_not_hide_the_human_one() {
+        use crate::catalog::{fixtures::*, load};
+        assert!(!Status::AutoPublished.is_open());
+        assert_eq!(
+            serde_json::to_value(Status::AutoPublished).unwrap(),
+            "auto_published"
+        );
+        let entry = |extra: Value| {
+            let mut entry = json!({"source": "community", "publisher_slug": "acme"});
+            if let (Some(target), Some(source)) = (entry.as_object_mut(), extra.as_object()) {
+                for (key, value) in source {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            plugin_entry("acme-crm", "x", entry)
+        };
+        // 1.0.0 approved by a person, 1.0.1 published by the automatic path from it.
+        let versions = [
+            Version {
+                kind: Kind::Plugin,
+                name: "acme-crm",
+                version: "1.0.0",
+                entry: entry(json!({})),
+            },
+            Version {
+                kind: Kind::Plugin,
+                name: "acme-crm",
+                version: "1.0.1",
+                entry: entry(json!({"approval": "auto", "base_version": "1.0.0"})),
+            },
+        ];
+        let snapshot = load(&store_with(&versions, 1), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let context = context();
+        let (_, sha) = tarball();
+        let (human, _) = complete_with(&context, None, "0.8.0", &sha).await;
+        let (auto, _) = complete_with(&context, None, "0.8.1", &sha).await;
+        rewrite(&context, &human, |record| {
+            record.status = Status::Approved;
+            record.version = "1.0.0".to_owned();
+        });
+        rewrite(&context, &auto, |record| {
+            record.status = Status::AutoPublished;
+            record.version = "1.0.1".to_owned();
+        });
+        // The record of the automatic version can be read (an unknown status would have made the baseline of the
+        // whole account unreadable) and is not what the next update is compared with.
+        let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.2", &sha).await;
+        let baseline = baseline.unwrap();
+        assert_eq!(
+            (baseline.version.as_str(), baseline.submission.as_str()),
+            ("1.0.0", human.as_str())
+        );
+        assert_eq!(baseline.upload_sha256, sha);
+        // And an automatic record does not count as an open submission of the account.
+        let open = [&auto];
+        assert!(open.iter().all(|id| {
+            let record: Submission =
+                serde_json::from_slice(&context.store.read(&submission_key(id)).unwrap()).unwrap();
+            !record.status.is_open()
+        }));
+    }
+
+    #[tokio::test]
+    async fn one_record_of_a_status_from_the_future_stops_neither_new_submissions_nor_the_baseline()
+    {
+        let (_, sha) = tarball();
+        let context = context();
+        let snapshot = catalog_with(json!({})).await;
+        let (approved, _) = complete_with(&context, None, "0.9.0", &sha).await;
+        rewrite(&context, &approved, |record| {
+            record.status = Status::Approved;
+            record.version = "1.0.0".to_owned();
+        });
+        // Another submission of the account has a status this version does not know.
+        let (_, body) = call(
+            &context,
+            "POST",
+            "/v1/publish/submissions",
+            Some("token-a"),
+            new_submission("acme", "acme-other", "1.0.0", &sha, 20),
+        )
+        .await;
+        let future = body["submission"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{body}"))
+            .to_owned();
+        let key = submission_key(&future);
+        let mut record: Value = serde_json::from_slice(&context.store.read(&key).unwrap()).unwrap();
+        record["status"] = json!("future_status");
+        context
+            .store
+            .insert(&key, serde_json::to_vec(&record).unwrap());
+        let read: Submission = serde_json::from_slice(&context.store.read(&key).unwrap()).unwrap();
+        assert_eq!(read.status, Status::Unknown);
+        assert!(!read.status.is_open());
+        // A new submission of the account is accepted (it was a 500)...
+        let (status, body) = call(
+            &context,
+            "POST",
+            "/v1/publish/submissions",
+            Some("token-a"),
+            new_submission("acme", "acme-third", "1.0.0", &sha, 20),
+        )
+        .await;
+        assert_eq!(status, 201, "{body}");
+        // ...and the baseline of the other plugin is still the approved upload (it was none).
+        let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.1", &sha).await;
+        let baseline = baseline.unwrap();
+        assert_eq!(
+            (
+                baseline.submission.as_str(),
+                baseline.upload_sha256.as_str()
+            ),
+            (approved.as_str(), sha.as_str())
+        );
+    }
+
+    #[tokio::test]
     async fn an_ambiguous_or_contradicted_approval_is_no_baseline() {
         let (_, sha) = tarball();
         let other = "c".repeat(64);
@@ -2044,54 +2214,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_submission_record_that_cannot_be_read_leaves_no_baseline_to_guess_from() {
+    async fn a_record_that_cannot_be_parsed_is_skipped_and_stops_neither_submissions_nor_other_baselines()
+     {
         let (_, sha) = tarball();
-        let context = context();
         let snapshot = catalog_with(json!({})).await;
+        let wrong_type = |name: &str, version: &str| {
+            serde_json::to_vec(&json!({"id": "x", "name": name, "version": version, "size_bytes": "big", "status": "approved"}))
+                .unwrap()
+        };
+        // Two forms: not JSON at all, and JSON of the wrong shape (a field of the wrong type). Another plugin's name
+        // (or none) is skipped; the baseline of acme-crm stays.
+        for (form, bytes) in [
+            ("not json", b"not json".to_vec()),
+            ("wrong type", wrong_type("acme-other", "1.0.0")),
+        ] {
+            let context = context();
+            let (a, _) = complete_with(&context, None, "0.9.0", &sha).await;
+            let (b, _) = complete_with(&context, None, "0.9.1", &sha).await;
+            rewrite(&context, &a, |record| {
+                record.status = Status::Approved;
+                record.version = "1.0.0".to_owned();
+            });
+            context.store.insert(&submission_key(&b), bytes);
+            // A new submission of the account is accepted (it was a 500), and the baseline of the plugin is the one.
+            let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.1", &sha).await;
+            let baseline = baseline.unwrap();
+            assert_eq!(
+                (
+                    baseline.submission.as_str(),
+                    baseline.upload_sha256.as_str()
+                ),
+                (a.as_str(), sha.as_str()),
+                "{form}"
+            );
+        }
+        // The unreadable record is the only candidate (it was the approved one): no baseline, a person reads it all.
+        for bytes in [b"not json".to_vec(), wrong_type("acme-crm", "1.0.0")] {
+            let context = context();
+            let (a, _) = complete_with(&context, None, "0.9.0", &sha).await;
+            context.store.insert(&submission_key(&a), bytes);
+            let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.1", &sha).await;
+            let baseline = baseline.unwrap();
+            assert_eq!(
+                (
+                    baseline.submission.as_str(),
+                    baseline.upload_sha256.as_str()
+                ),
+                ("", "")
+            );
+        }
+        // A record that cannot be parsed but names this very version could be a second approved upload of it: no
+        // guessing from the readable one.
+        let context = context();
         let (a, _) = complete_with(&context, None, "0.9.0", &sha).await;
         let (b, _) = complete_with(&context, None, "0.9.1", &sha).await;
         rewrite(&context, &a, |record| {
             record.status = Status::Approved;
             record.version = "1.0.0".to_owned();
         });
-        let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.1", &sha).await;
-        assert_eq!(
-            baseline.unwrap().upload_sha256,
-            sha,
-            "readable and alone it is the one"
-        );
-        // The other candidate cannot be read (it could be a second approved upload of that version).
-        let (_, body) = call(
-            &context,
-            "POST",
-            "/v1/publish/submissions",
-            Some("token-a"),
-            new_submission("acme", "acme-crm", "1.0.2", &sha, 20),
-        )
-        .await;
-        let id = body["submission"]["id"].as_str().unwrap().to_owned();
-        context.store.insert(&upload_key(&id), tarball().0);
         context
             .store
-            .insert(&submission_key(&b), b"not json".to_vec());
-        let authorization = Some("Bearer token-a".to_owned());
-        let response = handle(
-            &context,
-            Some(&snapshot),
-            "POST",
-            &complete_path(&id),
-            authorization.as_deref(),
-            b"{}",
-        )
-        .await;
-        assert_eq!(response.status, 200, "{}", response.body_text());
-        let sent = context
-            .queue
-            .sent()
-            .into_iter()
-            .rev()
-            .find(|message| message.id == id)
-            .unwrap();
-        assert_eq!(sent.baseline.unwrap().upload_sha256, "");
+            .insert(&submission_key(&b), wrong_type("acme-crm", "1.0.0"));
+        let (_, baseline) = complete_with(&context, Some(&snapshot), "1.0.1", &sha).await;
+        assert_eq!(baseline.unwrap().upload_sha256, "");
     }
 }

@@ -371,6 +371,7 @@ mod tests {
             submission: "s1".to_owned(),
             scanned_at: "2026-12-07T00:00:00Z".to_owned(),
             scanner: "test".to_owned(),
+            engine: Some(crate::scan::rules::engine_info()),
             feeds: Vec::new(),
             layers: Layers {
                 clamav: true,

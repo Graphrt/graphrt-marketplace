@@ -39,8 +39,10 @@ pub enum ReconcileError {
     Conflict,
 }
 
-/// The last published version of this plugin by this publisher that is not yanked: what a new version is
-/// compared with.
+/// The last published version of this plugin by this publisher that is not yanked **and that a person approved**:
+/// what a new version is compared with. A version published automatically (its statement says `approval: auto`, it
+/// only raised the version number of one a person approved) is skipped, so ten updates in a row are each compared
+/// with the same human-approved version and the chain is as strong as one update.
 pub fn baseline_for(
     snapshot: Option<&Snapshot>,
     name: &str,
@@ -51,7 +53,9 @@ pub fn baseline_for(
         .versions
         .iter()
         .filter(|release| {
-            release.yanked.is_none() && release.publisher_slug.as_deref() == Some(publisher)
+            release.yanked.is_none()
+                && release.approval.is_human()
+                && release.publisher_slug.as_deref() == Some(publisher)
         })
         .max_by(|left, right| left.parsed_version.cmp(&right.parsed_version))
         .map(|release| BaselineRef {
@@ -85,6 +89,9 @@ pub fn publisher_facts(
                 .iter()
                 .filter(|release| {
                     release.yanked.is_none()
+                        // What counts for the publisher is what a person approved (dormancy, first submission): an
+                        // automatic version has a human base and must not make a publisher look active.
+                        && release.approval.is_human()
                         && release.publisher_slug.as_deref() == Some(submission.publisher.as_str())
                 })
                 .collect()
@@ -629,6 +636,7 @@ mod tests {
             submission: "20261207-abc".to_owned(),
             scanned_at: crate::clock::iso_from_unix(NOW - 30),
             scanner: "test".to_owned(),
+            engine: Some(crate::scan::rules::engine_info()),
             feeds: Vec::new(),
             layers: RecordLayers {
                 clamav: true,
@@ -843,6 +851,96 @@ mod tests {
             ),
             (0, false, None)
         );
+    }
+
+    #[tokio::test]
+    async fn an_automatic_version_is_never_the_baseline_and_the_next_update_compares_with_the_human_one()
+     {
+        use crate::catalog::{Approval, fixtures::*, load};
+        let entry = |extra: serde_json::Value| {
+            let mut entry = serde_json::json!({"source": "community", "publisher_slug": "acme"});
+            for (key, value) in extra.as_object().unwrap() {
+                entry[key] = value.clone();
+            }
+            plugin_entry("acme-crm", "x", entry)
+        };
+        let entries = [
+            ("1.0.0", entry(serde_json::json!({}))),
+            ("1.0.5", entry(serde_json::json!({"approval": "human"}))),
+            (
+                "1.1.0",
+                entry(serde_json::json!({"approval": "auto", "base_version": "1.0.5"})),
+            ),
+            (
+                "1.1.1",
+                entry(serde_json::json!({"approval": "auto", "base_version": "1.0.5"})),
+            ),
+            ("1.2.0", entry(serde_json::json!({"approval": "robot"}))),
+            ("1.3.0", entry(serde_json::json!({"approval": ["auto"]}))),
+            // `null` is no field; a person's approval that has a base_version is odd but stays a person's.
+            ("1.0.6", entry(serde_json::json!({"approval": null}))),
+            (
+                "1.0.7",
+                entry(serde_json::json!({"approval": "human", "base_version": "1.0.5"})),
+            ),
+            ("1.0.8", entry(serde_json::json!({"base_version": "1.0.5"}))),
+        ];
+        let list: Vec<Version<'_>> = entries
+            .iter()
+            .map(|(version, entry)| Version {
+                kind: Kind::Plugin,
+                name: "acme-crm",
+                version,
+                entry: entry.clone(),
+            })
+            .collect();
+        let snapshot = load(&store_with(&list, 1), None).await.unwrap().unwrap();
+        let listing = snapshot.listing(Kind::Plugin, "acme-crm").unwrap();
+        let release = |version: &str| {
+            listing
+                .versions
+                .iter()
+                .find(|release| release.version == version)
+                .unwrap()
+        };
+        assert_eq!(release("1.0.0").approval, Approval::Human, "no field");
+        assert_eq!(release("1.0.5").approval, Approval::Human);
+        for version in ["1.0.6", "1.0.7", "1.0.8"] {
+            assert_eq!(release(version).approval, Approval::Human, "{version}");
+        }
+        assert_eq!(release("1.0.7").base_version.as_deref(), Some("1.0.5"));
+        assert_eq!(release("1.1.0").approval, Approval::Auto);
+        assert_eq!(release("1.1.0").base_version.as_deref(), Some("1.0.5"));
+        assert!(matches!(
+            release("1.2.0").approval,
+            Approval::Unrecognized(_)
+        ));
+        assert!(matches!(
+            release("1.3.0").approval,
+            Approval::Unrecognized(_)
+        ));
+        // The newest published version is 1.3.0, the newest a person approved is 1.0.5: that is what is compared.
+        let base = baseline_for(Some(&snapshot), "acme-crm", "acme").unwrap();
+        assert_eq!(base.version, "1.0.8");
+        // What counts for the publisher is the versions a person approved (the newest of those is the baseline).
+        let facts = publisher_facts(Some(&snapshot), None, &submission(Status::Scanning));
+        assert_eq!(facts.published_versions, 5);
+
+        // A plugin that has only automatic versions has no baseline at all (they have a human base, so this is a
+        // catalog that lost it): the next update is read in full, never compared with an automatic one.
+        let only_auto = [Version {
+            kind: Kind::Plugin,
+            name: "acme-crm",
+            version: "1.1.0",
+            entry: entry(serde_json::json!({"approval": "auto", "base_version": "1.0.0"})),
+        }];
+        let snapshot = load(&store_with(&only_auto, 1), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(baseline_for(Some(&snapshot), "acme-crm", "acme").is_none());
+        let facts = publisher_facts(Some(&snapshot), None, &submission(Status::Scanning));
+        assert_eq!(facts.published_versions, 0);
     }
 
     // ---- Regression tests of the independent review of PR 7 (review-pr7-security.md) ----

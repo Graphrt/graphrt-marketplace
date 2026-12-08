@@ -65,6 +65,15 @@ pub struct Pipeline<S, M> {
     osv_cache: Mutex<Option<(String, Arc<OsvIndex>)>>,
 }
 
+/// The record names the engine revision this build pins. A record with no `engine` (written before 0.7.0) or another
+/// revision was made by an engine whose hashes this one does not reproduce.
+fn made_by_this_engine(record: &ScanRecord) -> bool {
+    record
+        .engine
+        .as_ref()
+        .is_some_and(|engine| engine.rev == rules::ENGINE_REV)
+}
+
 impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
     pub fn new(
         store: S,
@@ -295,6 +304,7 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
             submission: message.id.clone(),
             scanned_at: now_iso(),
             scanner: self.scanner_version.clone(),
+            engine: Some(rules::engine_info()),
             feeds,
             layers: scan.layers,
             failure: if notes.is_empty() {
@@ -582,7 +592,12 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
         }
         let sha256 = &base.upload_sha256;
         let (record, record_key, source) = match self.approved_record(base).await? {
-            Some((record, key)) if rules::approved_usable(&record.report) => {
+            // A record made by another engine build is not used even when the comparison would accept it: the hash of
+            // a field with a number changed with PR 309, so an old record against a new scan reports a change that
+            // is not one. The approved upload is scanned again (below) instead.
+            Some((record, key))
+                if rules::approved_usable(&record.report) && made_by_this_engine(&record) =>
+            {
                 (record, key, "approved_scan")
             }
             _ => {
@@ -632,6 +647,7 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
                             submission: submission_id.to_owned(),
                             scanned_at: now_iso(),
                             scanner: self.scanner_version.clone(),
+                            engine: Some(rules::engine_info()),
                             feeds: feed_states(manifest, now_unix()),
                             layers: scan.layers,
                             failure: if scan.notes.is_empty() {
@@ -735,6 +751,7 @@ impl<S: ObjectStore + PublishStore, M: MalwareEngine> Pipeline<S, M> {
             && existing.is_stable()
             && existing.report.ruleset == rules::ruleset()
             && existing.scanner == self.scanner_version
+            && made_by_this_engine(existing)
             && age < SHARED_RECORD_MAX_AGE_SECONDS
     }
 
@@ -2272,6 +2289,130 @@ mod tests {
             store.read(&baseline_key(&published_sha)).is_none(),
             "nothing was scanned again"
         );
+    }
+
+    #[tokio::test]
+    async fn the_record_names_the_engine_and_the_ruleset_that_made_it() {
+        let store = fresh_store();
+        let record = run(
+            &store,
+            "engine",
+            &plugin_archive("acme-crm", &[("plugin.mjs", SOURCE)]),
+            None,
+        )
+        .await;
+        let engine = record.engine.as_ref().expect("the engine of the record");
+        assert_eq!(engine.name, "graphrt-plugin-scan");
+        assert_eq!(engine.rev, crate::scan::rules::ENGINE_REV);
+        assert_eq!(engine.version, crate::scan::rules::ENGINE_VERSION);
+        assert_eq!(engine.ruleset, record.report.ruleset);
+        assert_eq!(engine.ruleset, crate::scan::rules::ruleset());
+        assert!(record.scanner.starts_with("test") || !record.scanner.is_empty());
+        // A failed scan names it too: a reader that applies a minimum must be able to read it on every record.
+        let failed = run(&store, "engine-junk", b"not an archive", None).await;
+        assert!(failed.engine.is_some());
+        // The JSON has it, and a record of before it (no `engine`) still reads, as "no engine named".
+        let mut json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["engine"]["rev"], crate::scan::rules::ENGINE_REV);
+        json.as_object_mut().unwrap().remove("engine");
+        let old: ScanRecord = serde_json::from_value(json).unwrap();
+        assert!(old.engine.is_none());
+    }
+
+    /// PR 309 of Graphrt/graphrt: the numbers of `package.json` are compared as written. A parser turns `3e30` and
+    /// `3.0000000000000003e30` into one f64 and Node does not, so an update that changes one is a change of code.
+    #[tokio::test]
+    async fn a_number_that_a_parser_would_round_is_a_change_not_a_version_bump() {
+        let store = fresh_store();
+        let package = |version: &str, limit: &str| {
+            format!("{{\"name\":\"acme-crm\",\"version\":\"{version}\",\"limit\":{limit}}}\n")
+        };
+        let build = |version: &str, limit: &str| {
+            let mut manifest = crate::scan::rules::testing::manifest("acme-crm");
+            manifest["version"] = serde_json::json!(version);
+            let text = package(version, limit);
+            plugin_with_manifest("acme-crm", manifest, &[("package.json", text.as_str())])
+        };
+        let base = approved(&store, "v100", &build("1.0.0", "3e30"), "1.0.0").await;
+        // Only the version: eligible.
+        let same = run(
+            &store,
+            "num-same",
+            &build("1.0.1", "3e30"),
+            Some(base.clone()),
+        )
+        .await;
+        let outcome = comparison(&same);
+        assert_eq!(outcome["eligible"], true, "{outcome}");
+        assert!(list(&outcome, "version_only").contains(&"package.json".to_owned()));
+        // The same value for a parser, another number for Node: a change.
+        let rounded = run(
+            &store,
+            "num-rounded",
+            &build("1.0.2", "3.0000000000000003e30"),
+            Some(base),
+        )
+        .await;
+        let outcome = comparison(&rounded);
+        assert_eq!(outcome["eligible"], false, "{outcome}");
+        assert!(list(&outcome, "changed").contains(&"package.json".to_owned()));
+    }
+
+    /// A baseline written by an engine that hashed numbers differently (no `engine`, or another revision) reports a
+    /// change in a field with a number that is not one: it is not used, the approved upload is scanned again.
+    #[tokio::test]
+    async fn a_baseline_record_of_another_engine_is_scanned_again_not_used() {
+        for engine in [
+            None,
+            Some(crate::scan::record::EngineInfo {
+                rev: "0".repeat(40),
+                ..crate::scan::rules::engine_info()
+            }),
+        ] {
+            let store = fresh_store();
+            let build = |version: &str| {
+                let mut manifest = crate::scan::rules::testing::manifest("acme-crm");
+                manifest["version"] = serde_json::json!(version);
+                let text =
+                    format!("{{\"name\":\"acme-crm\",\"version\":\"{version}\",\"limit\":3e30}}\n");
+                plugin_with_manifest("acme-crm", manifest, &[("package.json", text.as_str())])
+            };
+            let base = approved(&store, "v100", &build("1.0.0"), "1.0.0").await;
+            // The record as the old engine wrote it: the hash of `limit` is not the one this engine computes.
+            let key = scan_key(&base.upload_sha256);
+            let mut record: ScanRecord =
+                serde_json::from_slice(&store.read(&key).unwrap()).unwrap();
+            record.engine = engine.clone();
+            for file in &mut record.report.files {
+                if file["path"] == "package.json" {
+                    file["fields"]["limit"] = serde_json::json!("0".repeat(64));
+                }
+            }
+            store.insert(&key, serde_json::to_vec(&record).unwrap());
+            let update = run(&store, "num-old", &build("1.0.1"), Some(base.clone())).await;
+            let outcome = comparison(&update);
+            assert_eq!(outcome["eligible"], true, "{engine:?}: {outcome}");
+            match &update.baseline {
+                BaselineOutcome::Compared { source, .. } => {
+                    assert_eq!(
+                        source.as_deref(),
+                        Some("rescan_of_approved_upload"),
+                        "{engine:?}"
+                    )
+                }
+                other => panic!("{other:?}"),
+            }
+            // The record of this engine is used as before (no scan again).
+            let store = fresh_store();
+            let base = approved(&store, "v100", &build("1.0.0"), "1.0.0").await;
+            let update = run(&store, "num-new", &build("1.0.1"), Some(base)).await;
+            match &update.baseline {
+                BaselineOutcome::Compared { source, .. } => {
+                    assert_eq!(source.as_deref(), Some("approved_scan"))
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     /// The record of the approved upload as an older engine wrote it: no files, so the comparison cannot use it.

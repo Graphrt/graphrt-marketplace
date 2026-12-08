@@ -327,6 +327,27 @@ pub fn ruleset() -> &'static str {
     engine::RULESET
 }
 
+/// The git revision of `graphrt-plugin-scan` this build pins (`Cargo.toml`; a test keeps the two equal).
+pub const ENGINE_REV: &str = "65988d84f58a155ba2f8ffb352c4bb1d1cf96107";
+/// The version of that crate (`Cargo.lock`; a test keeps the two equal). It does **not** change with every engine
+/// change (the number fix of Graphrt/graphrt PR 309 did not move it, nor `RULESET`), which is why the revision is
+/// recorded too.
+pub const ENGINE_VERSION: &str = "0.12.1";
+
+/// What the record says about the engine that made it: the crate, its version and revision, the ruleset of the report
+/// and the schemas it writes. The reader applies its minimum to these and to `scanner` (the marketplace's own version,
+/// which moves with every engine pin); the record does not decide whether it is new enough.
+pub fn engine_info() -> crate::scan::record::EngineInfo {
+    crate::scan::record::EngineInfo {
+        name: "graphrt-plugin-scan".to_owned(),
+        version: ENGINE_VERSION.to_owned(),
+        rev: ENGINE_REV.to_owned(),
+        ruleset: engine::RULESET.to_owned(),
+        report_schema: engine::REPORT_SCHEMA,
+        comparison_schema: engine::COMPARISON_SCHEMA,
+    }
+}
+
 /// Archives for tests, built in memory by the crate's test kit.
 #[cfg(test)]
 pub mod testing {
@@ -368,6 +389,24 @@ pub mod testing {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn the_recorded_engine_is_the_one_that_is_pinned() {
+        let manifest = include_str!("../../Cargo.toml");
+        let pin = manifest
+            .lines()
+            .find(|line| line.starts_with("graphrt-plugin-scan = {") && !line.contains("testkit"))
+            .expect("the pin of the crate");
+        assert!(pin.contains(&format!("rev = \"{ENGINE_REV}\"")), "{pin}");
+        let lock = include_str!("../../Cargo.lock");
+        let at = lock
+            .find("name = \"graphrt-plugin-scan\"")
+            .expect("the crate in the lock");
+        let block: Vec<&str> = lock[at..].lines().take(4).collect();
+        assert_eq!(block[1], format!("version = \"{ENGINE_VERSION}\""));
+        assert!(block[2].contains(ENGINE_REV), "{block:?}");
+        assert_eq!(engine_info().ruleset, ruleset());
+    }
 
     #[test]
     fn garbage_is_a_rejection_not_a_failure() {

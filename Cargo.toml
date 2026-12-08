@@ -1,6 +1,6 @@
 [package]
 name = "graphrt-marketplace"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "plugins.graphrt.com: serves the signed Graphrt plugin marketplace"
@@ -33,7 +33,7 @@ futures = "0.3.34"
 hex = "0.4.3"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"], optional = true }
 # The rule engine of the plugin scan (Graphrt/graphrt#302), pinned to the revision of its branch until it merges.
-graphrt-plugin-scan = { git = "https://github.com/Graphrt/graphrt", rev = "1b1e546f468c2c8d00fe8a92b8da24a3206a2c9d" }
+graphrt-plugin-scan = { git = "https://github.com/Graphrt/graphrt", rev = "65988d84f58a155ba2f8ffb352c4bb1d1cf96107" }
 lambda_http = "1.3.2"
 lambda_runtime = "1.5.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
@@ -50,7 +50,7 @@ yara-x = { version = "=1.14.0", default-features = false, features = ["constant-
 zip = { version = "9.9.0", default-features = false, features = ["deflate"], optional = true }
 
 [dev-dependencies]
-graphrt-plugin-scan = { git = "https://github.com/Graphrt/graphrt", rev = "1b1e546f468c2c8d00fe8a92b8da24a3206a2c9d", features = ["testkit"] }
+graphrt-plugin-scan = { git = "https://github.com/Graphrt/graphrt", rev = "65988d84f58a155ba2f8ffb352c4bb1d1cf96107", features = ["testkit"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "test-util"] }
 
 [profile.release]

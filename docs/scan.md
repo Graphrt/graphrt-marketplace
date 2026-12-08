@@ -46,7 +46,9 @@ YARA only match them.
 | size of the change | against the approved upload of the last published version of the same publisher | rule 6 of the decision |
 
 Baseline of "permissions grew" and of the comparison: the last published, not yanked version of the same plugin by the
-same publisher (from the signed catalog), and the **upload a person approved** for it: the API finds the approved
+same publisher **that a person approved** (from the signed catalog; a version whose statement says `approval: "auto"`,
+published automatically because its upload only raised the version number of an approved one, is skipped, and so is a
+statement whose `approval` is a value this code does not know), and the **upload a person approved** for it: the API finds the approved
 submission of that name and version in the records of the submitter's account (only the review workflow writes that
 status; the registry pins the same sha256 as `tarball_sha256`) and puts its id and upload sha256 in the queue
 message. The report is the record the scanner wrote when that upload was submitted (see below). Nothing of it comes
@@ -160,7 +162,7 @@ passes through as JSON into the baseline. What the pin changes for the service:
 - `yara-x` is `=1.14.0` with its feature `inventory`: the crate pins `bumpalo =3.19.0` (through oxc) and every
   `yara-x` after 1.14 needs a `wasmtime` that wants `bumpalo 3.20`. Move it up when the crate's `oxc` does.
 
-## Comparison with the last published version (`compare`)
+## Comparison with the last version a person approved (`compare`)
 
 For an update (a plugin that has a published version by the same publisher) the record has, next to `report`:
 
@@ -173,6 +175,22 @@ exactly the contract of `docs/scan-record-compare.md` in graphrt-plugins (the en
 reviewed, which has the shape of a new submission). `report.files` has the sha256 and the findings (by index) of every
 file; the service layers (ClamAV, YARA, advisories) are added to the report and the indices rewritten, because the
 engine refuses a report whose files and findings disagree.
+
+**Who approved a version** is read from the signed statement: `entry.approval` is absent or `"human"` for a version a
+person reviewed (every statement written so far), `"auto"` for a version the automatic path published (with
+`entry.base_version`, the human version it derives from). `null` is the same as no field, and `base_version` on a statement that reads as a person's approval stays a person's approval but is logged as an unexpected shape. Anything else is not a person's approval. The submission
+record of an automatic version has the status `auto_published` (written by the release of graphrt-plugins): it is not
+open, it is never the baseline, and the account's records stay readable with it. For the decision rules (a publisher's
+first submission, dormancy) only the versions a person approved count. Ten automatic updates in a row are therefore
+each compared with the same human-approved upload.
+
+**The engine behind a record.** `scanner` is the marketplace's version (it moves with every engine pin and with the YARA
+rules) and the record has `engine`: `{name, version, rev, ruleset, report_schema, comparison_schema}`, the crate, its
+git revision, the ruleset of the report and the schemas written (a record of before 0.7.0 has no `engine`, which a
+reader that needs a minimum treats as too old). A baseline record with no `engine`, or with another `engine.rev` than this build pins, is not used: the approved upload is scanned again (the hash of a field with a number changed with PR 309, so an old record would report a change that is not one). A submission record with a status this version does not know is read as `unknown`: it is not open and not a baseline, and the account's other submissions and baselines are unaffected. A record that cannot be parsed at all (not JSON, a field of the wrong type) is skipped with a warning and does the same; only when it names the very version of the baseline (it could be a second approved upload) or is the only candidate is there no baseline, and a person reads the update in full. The crate's `version` and the `ruleset` did not move with the fix of
+Graphrt/graphrt PR 309 (numbers compared as written; both are `0.12.1` and `plugin-scan/1` before and after): the
+first marketplace version with it is **0.7.0** (engine `rev` `65988d84f58a`), so a minimum is applied to `scanner`
+(semver of the marketplace) and to `engine.rev`, not to the crate's version or the ruleset alone.
 
 Where the approved report comes from, in this order (`baseline.source`, `baseline.record_key`):
 

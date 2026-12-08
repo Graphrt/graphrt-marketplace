@@ -30,6 +30,24 @@ pub enum LoadError {
     BadHead(String),
 }
 
+/// Who approved a published version, as its signed statement says (`entry.approval`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Approval {
+    /// A person reviewed it. Every statement written before the automatic path has no `approval` field and is this.
+    Human,
+    /// Published automatically from a version a person approved (`entry.base_version`): the upload only raised the
+    /// version number. It is never what an update is compared with.
+    Auto,
+    /// A value this code does not know. Not a person's approval: fail closed, as `Auto` is.
+    Unrecognized(String),
+}
+
+impl Approval {
+    pub fn is_human(&self) -> bool {
+        matches!(self, Approval::Human)
+    }
+}
+
 /// One plugin or skill version, with the fields search and filters use.
 #[derive(Debug, Clone)]
 pub struct Release {
@@ -55,6 +73,10 @@ pub struct Release {
     pub platforms: Vec<String>,
     pub min_app_version: Option<semver::Version>,
     pub yanked: Option<String>,
+    /// Who approved it (`entry.approval`; no field means a person did).
+    pub approval: Approval,
+    /// For an automatic version, the version a person approved that it was derived from (`entry.base_version`).
+    pub base_version: Option<String>,
 }
 
 /// Everything about one name: its head entry's pointers and every pinned version, newest first.
@@ -290,6 +312,23 @@ pub fn release_from_signed(
             .map(|object| object.keys().cloned().collect::<Vec<_>>())
             .unwrap_or_default()
     };
+    // `null` is the same as no field (a statement written before the field existed): a person approved it.
+    let approval = match entry.get("approval") {
+        None | Some(serde_json::Value::Null) => Approval::Human,
+        Some(serde_json::Value::String(value)) if value == "human" => Approval::Human,
+        Some(serde_json::Value::String(value)) if value == "auto" => Approval::Auto,
+        Some(other) => Approval::Unrecognized(other.to_string()),
+    };
+    // `base_version` belongs to an automatic version. On one that reads as a person's approval it is an unexpected
+    // shape (the release forgot `approval`, or wrote `null`): it stays a person's approval, as every statement
+    // before the field is, and it is logged so that it is seen.
+    if approval.is_human() && entry.get("base_version").is_some() {
+        tracing::warn!(
+            name = %statement.name,
+            version = %statement.version,
+            "a statement has base_version but no approval of `auto`: read as approved by a person"
+        );
+    }
     Ok(Release {
         kind,
         name: statement.name.clone(),
@@ -312,6 +351,8 @@ pub fn release_from_signed(
         min_app_version: text("min_app_version")
             .and_then(|value| semver::Version::parse(&value).ok()),
         yanked,
+        approval,
+        base_version: text("base_version"),
         signed,
     })
 }

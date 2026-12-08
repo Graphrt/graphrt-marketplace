@@ -150,7 +150,7 @@ collab `/v1/me` who it is and never stores the token. Answers are `no-store`.
 | `GET /v1/publish/me` | The account and its publishers (`status` `pending` until Graphrt approves the publisher at its first review) |
 | `POST /v1/publish/submissions` | `{"publisher", "publisher_name" (first time), "name", "version", "size_bytes", "sha256"}`: claims the publisher slug and the plugin name for this account (first come; official names refused), records the submission (`uploading`) and answers with a presigned `upload` (`PUT`, exact `content-length` and `x-amz-checksum-sha256`, 15 minutes) |
 | `POST /v1/publish/submissions/<id>/complete` | Checks the upload's size and sha256 and queues it for the scan (`scanning`). Asking again while it is `scanning` queues it once more (a lost queue message) |
-| `GET /v1/publish/submissions`, `GET /v1/publish/submissions/<id>` | The account's submissions: `uploading`, `scanning`, `pending` (scanned, waiting for a human), `in_review` (`review_url`: the draft pull request), `approved`, `rejected` (`note`) |
+| `GET /v1/publish/submissions`, `GET /v1/publish/submissions/<id>` | The account's submissions: `uploading`, `scanning`, `pending` (scanned, waiting for a human), `in_review` (`review_url`: the draft pull request), `approved`, `rejected` (`note`), `auto_published` (published by the automatic path from a version a person approved; written by the release of graphrt-plugins, nothing in this service writes it) |
 
 A submission has, besides its metadata: `upload_key` (where the archive is below `v1/`), and once scanned `scan`:
 
