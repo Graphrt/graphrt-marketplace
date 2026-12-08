@@ -111,9 +111,12 @@ impl FeedsManifest {
 
 /// Where the report of an approved upload is kept when it was made by a new scan of that upload (the record of its
 /// own submission is from an older engine, or from feeds that were stale). Written once (`If-None-Match`); it is the
-/// result of a scan, not an approval.
-pub fn baseline_key(approved_sha256: &str) -> String {
-    format!("publish/scans/baselines/{approved_sha256}.json")
+/// result of a scan, not an approval. The slot is bound to the engine revision (`engine.rev`, first 12 characters): a
+/// record of an older engine cannot occupy the slot of the one that is running, which would send every update to a
+/// scan again (the slot is written once).
+pub fn baseline_key(approved_sha256: &str, engine_rev: &str) -> String {
+    let rev: String = engine_rev.chars().take(12).collect();
+    format!("publish/scans/baselines/{approved_sha256}.{rev}.json")
 }
 
 /// The same for a baseline scan that cannot be the shared one (the shared one is older than the feeds allow, or was
