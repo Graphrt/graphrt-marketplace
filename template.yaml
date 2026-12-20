@@ -38,6 +38,23 @@ Conditions:
     - !Not [!Equals [!Ref DomainName, '-']]
     - !Not [!Equals [!Ref CertificateArn, '-']]
 
+# Cost allocation (Billing and Cost Management, Cost allocation tags): `graphrt:marketplace` groups this stack the way
+# `graphrt:gateway` groups the gateway, `project` is an active tag already, so the cost shows per product from the
+# first deploy. The functions and the HTTP API take the map form from Globals (PropagateTags tags what SAM generates
+# for them: the schedule rule, the API stage); the buckets, log groups, queues, alarms and the distribution carry the
+# same two tags in list form.
+Globals:
+  Function:
+    Tags:
+      graphrt:marketplace: 'true'
+      project: graphrt-marketplace
+    PropagateTags: true
+  HttpApi:
+    Tags:
+      graphrt:marketplace: 'true'
+      project: graphrt-marketplace
+    PropagateTags: true
+
 Resources:
   # The signed files: v1/head.json, v1/statements/<sha256>.json, v1/blobs/{icons,details}/*. Written only by
   # graphrt-plugins' release workflow (role gha-publish-graphrt-plugins), read by the Lambda and, for blobs, by
@@ -47,6 +64,7 @@ Resources:
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
+      Tags: [{ Key: graphrt:marketplace, Value: 'true' }, { Key: project, Value: graphrt-marketplace }]
       BucketName: !Sub graphrt-marketplace-${AWS::AccountId}
       VersioningConfiguration:
         Status: Enabled
@@ -121,6 +139,7 @@ Resources:
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
+      Tags: [{ Key: graphrt:marketplace, Value: 'true' }, { Key: project, Value: graphrt-marketplace }]
       BucketName: !Sub graphrt-marketplace-${AWS::AccountId}-logs
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
@@ -143,6 +162,7 @@ Resources:
     Type: AWS::Logs::LogGroup
     DeletionPolicy: Delete
     Properties:
+      Tags: [{ Key: graphrt:marketplace, Value: 'true' }, { Key: project, Value: graphrt-marketplace }]
       LogGroupName: /aws/lambda/graphrt-marketplace-api
       RetentionInDays: 14
 
@@ -216,6 +236,7 @@ Resources:
   ScanDeadLetterQueue:
     Type: AWS::SQS::Queue
     Properties:
+      Tags: [{ Key: graphrt:marketplace, Value: 'true' }, { Key: project, Value: graphrt-marketplace }]
       QueueName: graphrt-marketplace-scan-dlq
       MessageRetentionPeriod: 1209600
       SqsManagedSseEnabled: true
@@ -223,6 +244,7 @@ Resources:
   ScanQueue:
     Type: AWS::SQS::Queue
     Properties:
+      Tags: [{ Key: graphrt:marketplace, Value: 'true' }, { Key: project, Value: graphrt-marketplace }]
       QueueName: graphrt-marketplace-scan
       # Three times the scanner timeout: a message is not handed out again while it is being scanned, and one whose
       # scanner was killed is tried again after 30 minutes (three tries, then the dead letter queue; the sweeper of the
@@ -238,6 +260,7 @@ Resources:
     Type: AWS::Logs::LogGroup
     DeletionPolicy: Delete
     Properties:
+      Tags: [{ Key: graphrt:marketplace, Value: 'true' }, { Key: project, Value: graphrt-marketplace }]
       LogGroupName: /aws/lambda/graphrt-marketplace-scanner
       RetentionInDays: 14
 
@@ -282,6 +305,7 @@ Resources:
     Type: AWS::Logs::LogGroup
     DeletionPolicy: Delete
     Properties:
+      Tags: [{ Key: graphrt:marketplace, Value: 'true' }, { Key: project, Value: graphrt-marketplace }]
       LogGroupName: /aws/lambda/graphrt-marketplace-feeds
       RetentionInDays: 14
 
@@ -318,6 +342,7 @@ Resources:
     Type: AWS::Logs::LogGroup
     DeletionPolicy: Delete
     Properties:
+      Tags: [{ Key: graphrt:marketplace, Value: 'true' }, { Key: project, Value: graphrt-marketplace }]
       LogGroupName: /aws/lambda/graphrt-marketplace-reconcile
       RetentionInDays: 14
 
@@ -371,6 +396,7 @@ Resources:
   ScanDeadLetterAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
+      Tags: [{ Key: graphrt:marketplace, Value: 'true' }, { Key: project, Value: graphrt-marketplace }]
       AlarmName: graphrt-marketplace-scan-dead-letters
       AlarmDescription: A submission could not be scanned three times and is in the dead letter queue (the sweeper sends it to a human)
       Namespace: AWS/SQS
@@ -388,6 +414,7 @@ Resources:
   FeedsNotRunningAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
+      Tags: [{ Key: graphrt:marketplace, Value: 'true' }, { Key: project, Value: graphrt-marketplace }]
       AlarmName: graphrt-marketplace-feeds-not-running
       AlarmDescription: The feeds function did not run in the last day; after 48 hours every scan is incomplete and goes to a human
       Namespace: AWS/Lambda
@@ -404,6 +431,7 @@ Resources:
   FeedsFailedAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
+      Tags: [{ Key: graphrt:marketplace, Value: 'true' }, { Key: project, Value: graphrt-marketplace }]
       AlarmName: graphrt-marketplace-feeds-failed
       AlarmDescription: A refresh of the scan feeds failed (a source could not be fetched or its result was refused)
       Namespace: AWS/Lambda
@@ -420,6 +448,7 @@ Resources:
   ScannerFailedAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
+      Tags: [{ Key: graphrt:marketplace, Value: 'true' }, { Key: project, Value: graphrt-marketplace }]
       AlarmName: graphrt-marketplace-scanner-failed
       AlarmDescription: The scanner function failed (out of memory, timeout or an error); the message is retried and the submission ends in review
       Namespace: AWS/Lambda
@@ -436,6 +465,7 @@ Resources:
   ReconcileFailedAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
+      Tags: [{ Key: graphrt:marketplace, Value: 'true' }, { Key: project, Value: graphrt-marketplace }]
       AlarmName: graphrt-marketplace-reconcile-failed
       AlarmDescription: A finished scan could not be applied to its submission, or the sweep failed
       Namespace: AWS/Lambda
@@ -453,6 +483,7 @@ Resources:
   SweepNotRunningAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
+      Tags: [{ Key: graphrt:marketplace, Value: 'true' }, { Key: project, Value: graphrt-marketplace }]
       AlarmName: graphrt-marketplace-sweep-not-running
       AlarmDescription: The sweep of submissions waiting for a scan did not run; a scan that never arrives would wait for a publisher to ask
       Namespace: AWS/Lambda
@@ -486,6 +517,7 @@ Resources:
   AuditFailedAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
+      Tags: [{ Key: graphrt:marketplace, Value: 'true' }, { Key: project, Value: graphrt-marketplace }]
       AlarmName: graphrt-marketplace-audit-write-failed
       AlarmDescription: An audit event could not be written to the audit bucket
       Namespace: graphrt-marketplace
@@ -526,6 +558,7 @@ Resources:
   Distribution:
     Type: AWS::CloudFront::Distribution
     Properties:
+      Tags: [{ Key: graphrt:marketplace, Value: 'true' }, { Key: project, Value: graphrt-marketplace }]
       DistributionConfig:
         Comment: plugins.graphrt.com (graphrt-marketplace)
         Enabled: true
